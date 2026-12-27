@@ -1,0 +1,58 @@
+{
+  "project": "PRD-02",
+  "random_seeds": [42, 123, 2026],
+  "split_seed": 42,
+  "data_paths": {
+    "ecoli_reg_dir": "data/promoter/reg_and_gen/Datasets/Escherichia coli",
+    "strength_promoter_npy": "data/promoter/strenth/data/promoter.npy",
+    "strength_expr_npy": "data/promoter/strenth/data/gene_expression.npy",
+    "strength_physchem_csv": "data/promoter/strenth/data/promoter_physicochemical.csv"
+  },
+  "output_dirs": {
+    "splits_dir": "artifacts/splits",
+    "checkpoints_dir": "artifacts/checkpoints",
+    "eval_results_dir": "results/evaluation"
+  },
+  "sequence": {
+    "target_length": 50,
+    "validity_crop_lengths": [50, 81],
+    "homopolymer_threshold": 6
+  },
+  "models": {
+    "dnabert_model_name": "zhihan1996/DNABERT-2-117M",
+    "generator_ar_primary": "LongSafari/hyenadna-medium-160k-seqlen-hf",
+    "generator_ar_small": "LongSafari/hyenadna-small-32k-seqlen-hf",
+    "generator_mlm_primary": "InstaDeepAI/nucleotide-transformer-v2-250m-multi-species",
+    "generator_mlm_small": "InstaDeepAI/nucleotide-transformer-v2-50m-multi-species",
+    "validity_lora_r": 8,
+    "validity_lora_alpha": 16,
+    "strength_lora_r": 8,
+    "strength_lora_alpha": 16,
+    "independent_ensemble_seeds": [42, 123, 2026]
+  },
+  "training": {
+    "batch_size_dnabert": 32,
+    "grad_accum_steps": 2,
+    "batch_size_independent": 128,
+    "use_amp_fp16": true,
+    "validity_epochs": 12,
+    "validity_lr": 3e-4,
+    "strength_dnabert_epochs": 25,
+    "strength_dnabert_lr": 2e-4,
+    "strength_independent_epochs": 50,
+    "strength_independent_lr": 1e-3,
+    "corr_loss_weight": 0.3,
+    "early_stop_patience": 6
+  },
+  "evaluation": {
+    "validity_threshold": 0.5,
+    "target_tolerance": 0.15,
+    "high_strength_quantile": 0.8,
+    "reward_weights": {
+      "validity": 1.0,
+      "strength": 1.5,
+      "motif": 0.3,
+      "homopolymer_penalty": 0.5
+    }
+  }
+}

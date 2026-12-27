@@ -1,0 +1,35 @@
+# Python bytecode & caches
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.mypy_cache/
+
+# Virtual environments
+.venv/
+venv/
+env/
+
+# Large datasets & binary model weights (keep frozen split JSONs in artifacts/splits/)
+data/
+*.npy
+*.npz
+*.tar.gz
+*.zip
+*.pt
+*.pth
+*.bin
+*.safetensors
+*.ckpt
+artifacts/checkpoints/
+
+# Large intermediate experiment outputs (commit summary tables/plots selectively if needed)
+results/generated/*.csv
+results/evaluation/*/per_sequence_scores.csv
+
+# OS / IDE metadata
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+*.swp
