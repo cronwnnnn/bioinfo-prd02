@@ -55,7 +55,22 @@ class ProxyOracle:
 
         self.strength_model = None
         self.strength_tokenizer = None
-        self.strength_meta: Dict[str, float] = {}
+        self.strength_meta: Dict[str, float] = dict(
+            self.cfg.get("evaluation", {}).get("default_strength_quantiles", {
+                "p20_norm": 0.1542,
+                "p50_norm": 0.2179,
+                "p80_norm": 0.3209,
+                "p90_norm": 0.4003,
+            })
+        )
+        # Load exact frozen split metadata if available
+        split_file = os.path.join(
+            self.cfg["output_dirs"]["splits_dir"],
+            f"ecoli_strength_len{self.cfg['sequence']['target_length']}_seed{self.cfg['split_seed']}.json",
+        )
+        if os.path.exists(split_file):
+            with open(split_file, "r", encoding="utf-8") as f:
+                self.strength_meta.update(json.load(f).get("meta", {}))
 
         if load_validity:
             self._load_validity()
@@ -163,12 +178,12 @@ class ProxyOracle:
         except ValueError:
             pass
         if lvl in ("high", "strong"):
-            return float(self.strength_meta.get("p80_norm", 0.75))
+            return float(self.strength_meta.get("p80_norm", 0.3209))
         if lvl in ("medium", "mid", "moderate"):
-            return float(self.strength_meta.get("p50_norm", 0.50))
+            return float(self.strength_meta.get("p50_norm", 0.2179))
         if lvl in ("low", "weak"):
-            return float(self.strength_meta.get("p20_norm", 0.25))
-        return float(self.strength_meta.get("p80_norm", 0.75))
+            return float(self.strength_meta.get("p20_norm", 0.1542))
+        return float(self.strength_meta.get("p80_norm", 0.3209))
 
     def compute_reward(
         self,

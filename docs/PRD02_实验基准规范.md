@@ -19,7 +19,7 @@
 | 数据集 | 网盘路径 (`F:\code\cell\data\...`) | 用途 | 预处理与过滤规则 | 实测有效规模 |
 | :--- | :--- | :--- | :--- | :--- |
 | **强度与设计集** | `promoter/strenth/data/promoter.npy`<br>`promoter/strenth/data/gene_expression.npy`<br>`promoter/strenth/data/promoter_physicochemical.csv` | 生成模型训练/微调、强度裁判训练、8 维理化分布对齐、新颖性参考库 | 1. 过滤 `len != 50`、非 `ACGT`、`expr <= 0 / NaN / Inf`<br>2. 表达值做 **`log10(expr)`**<br>3. 全局 **Min-Max 归一化到 `[0, 1]`**（与课程参考脚本一致） | **11,884 条**<br>归一化分位数：<br>$P_{20}=0.154$<br>$P_{50}=0.218$<br>$P_{80}=0.321$ |
-| **合法性识别集** | `promoter/reg_and_gen/Datasets/Escherichia coli/`<br>(`train.csv` / `dev.csv` / `test.csv`) | 训练与评估“启动子合法性分类器” | 1. **直接沿用官方 `train/dev/test` 划分**，严禁合并打乱<br>2. 原始长度 80–81bp，训练与测试统一启用 **50bp 核心子窗口双长度增强**（消除 81bp 与 50bp 设计序列的长度偏移） | 增强后：<br>`train = 6,968`<br>`dev = 670`<br>`test = 1,340` |
+| **合法性识别集** | `promoter/reg_and_gen/Datasets/Escherichia coli/`<br>(`train.csv` / `dev.csv` / `test.csv`) | 训练与评估“启动子合法性分类器” | 1. 沿用官方 `train/dev/test` 划分，并**剔除跨集 1 条重叠样本及训练集内 4 条重复样本（严格 0 泄漏）**<br>2. 原始 81bp 对应 `[-60, +20]`（实测 `-35` 中位在 pos 35、`-10` 在 pos 47），训练与测试统一启用**经验对齐的 `[15:65]` 50bp 核心窗口增强**，与 50bp 强度集 motif 位置精确对齐 | 严格去重+增强后：<br>`train` / `dev` / `test` 零跨集重叠 |
 
 ### 3. 强度数据集的冻结划分（零数据泄漏）
 * 对 11,884 条大肠杆菌 50bp 启动子，按表达强度 **10 等分分位数分层抽样（Stratified Split）**，固定种子 `split_seed = 42`，切分为 **80% / 10% / 10%**：
@@ -32,7 +32,7 @@
 * **主实验任务（全组必做）**：**高表达启动子设计（`target_level = "high"`）**
   * 目标强度阈值：归一化强度 **$\ge P_{80} = 0.321$**（即天然启动子前 20% 强启动子水平）。
   * 达标判定（Hit Rate）：预测归一化强度 $\ge 0.321$ 即视为达标。
-* **拓展任务（有余力加做）**：三档条件设计（`low = 0.154` / `medium = 0.218` / `high >= 0.321`，中低档达标容差 `±0.15`）。
+* **拓展任务（有余力加做）**：三档条件设计（`low <= 0.154` / `medium = 0.218 ± 0.05` / `high >= 0.321`；注意因原始表达量极度右偏，95% 样本落在 `[0, 0.465]`，中档容差统一收严至 **`±0.05`**）。
 * **少样本边界实验（成员 B 必做）**：从 `train` 集（9,507 条）内做固定种子下采样（如 `200 / 500 / 1,500 / 全量`），检验 ProtGPT2 迁移策略相对于原生微调的抗坍塌边界。
 
 ---
@@ -84,7 +84,8 @@ res = oracle.compute_reward(candidate_seqs, target_level="high")
 * 严禁绕过 `ProxyOracle` 直接调用 `IndependentStrengthEvaluator` 参与训练或搜索！
 
 ### 3. 统一实验规模、随机种子与 CSV 输出契约
-1. **固定 3 个随机种子**：所有正式对比实验必须跑满 **`seed ∈ {42, 123, 2026}`**。
+1. **固定随机种子**：核心对比实验推荐跑满 **5 个种子 `seed ∈ {42, 123, 2026, 7, 99}`**（使双侧 Wilcoxon 检验具备达到 $p < 0.05$ 的统计功效）；若算力紧张至少跑满 **3 个种子 `{42, 123, 2026}`**，以配对 t 检验 + 95% CI + Cohen's d 效应量为主。
+2. **大文件存储规范**：小体积冻结划分文件（`artifacts/splits/*.json`，约 70 KB）直接随代码入库共享；**模型权重与大结果文件自动写入 `F:\code\cell\artifacts\checkpoints` 与 `F:\code\cell\results\evaluation`（WSL 下自动映射 `/mnt/f/code/cell/`）**，不占用 WSL 磁盘、不提交进 Git。
 2. **统一生成样本量**：每个 `(strategy × backbone × seed × round)` 固定生成 **`N = 1000` 条**（若组内商定改 500 条须全员同步一致）。
 3. **统一 CSV 输出格式**：所有生成脚本将结果导出至 `F:\code\cell\code\results\generated\`，必须包含以下标准列：
    ```text

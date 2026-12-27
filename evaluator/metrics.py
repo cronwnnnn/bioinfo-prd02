@@ -192,7 +192,7 @@ def compute_5d_group_metrics(
     target_strength: float,
     target_level: str = "high",
     validity_threshold: float = 0.5,
-    target_tolerance: float = 0.15,
+    target_tolerance: float = 0.05,
 ) -> Tuple[Dict[str, float], np.ndarray]:
     """Compute the full 5D metric suite for a single (strategy, backbone, seed, round) run."""
     seqs = per_seq_df["sequence"].tolist()
@@ -203,6 +203,8 @@ def compute_5d_group_metrics(
     has_val = not np.all(np.isnan(val_probs))
     validity_pass_rate = float(np.nanmean(val_probs >= validity_threshold)) if has_val else float("nan")
     validity_mean_prob = float(np.nanmean(val_probs)) if has_val else float("nan")
+    has_ppl = "glm_perplexity" in per_seq_df.columns and not per_seq_df["glm_perplexity"].isna().all()
+    glm_ppl_mean = float(np.nanmean(per_seq_df["glm_perplexity"])) if has_ppl else float("nan")
 
     # 2. Effectiveness (Proxy Oracle A + Independent Evaluator B)
     proxy_s = per_seq_df["proxy_strength"].to_numpy(dtype=np.float64)
@@ -212,11 +214,13 @@ def compute_5d_group_metrics(
     has_proxy = not np.all(np.isnan(proxy_s))
     has_indep = not np.all(np.isnan(indep_s))
 
-    is_high_mode = str(target_level).strip().lower() in ("high", "strong")
+    lvl_norm = str(target_level).strip().lower()
 
     def _hit_rate(arr: np.ndarray) -> float:
-        if is_high_mode:
+        if lvl_norm in ("high", "strong"):
             return float(np.nanmean(arr >= target_strength))
+        if lvl_norm in ("low", "weak"):
+            return float(np.nanmean(arr <= target_strength))
         return float(np.nanmean(np.abs(arr - target_strength) <= target_tolerance))
 
     if has_proxy and has_indep and np.std(proxy_s) > 1e-8 and np.std(indep_s) > 1e-8:
@@ -250,6 +254,7 @@ def compute_5d_group_metrics(
         # Dim 1: Validity
         "validity_pass_rate": validity_pass_rate,
         "validity_mean_prob": validity_mean_prob,
+        "glm_perplexity_mean": glm_ppl_mean,
         "canonical_motif_rate": float(per_seq_df["has_canonical_motif"].mean()),
         "joint_motif_mean": float(per_seq_df["joint_motif_score"].mean()),
         "homopolymer_defect_rate": float(per_seq_df["has_homopolymer_defect"].mean()),
@@ -355,11 +360,12 @@ def compute_paired_significance(
             mean_diff = float(np.mean(diff))
             sd_diff = float(np.std(diff, ddof=1))
 
-            # 95% confidence interval of paired difference
+            # 95% confidence interval of paired difference & Cohen's d effect size
             se = sd_diff / np.sqrt(len(diff))
             t_crit = float(student_t.ppf(0.975, df=len(diff) - 1)) if len(diff) > 1 else 0.0
             ci_low = mean_diff - t_crit * se
             ci_high = mean_diff + t_crit * se
+            cohens_d = float(mean_diff / (sd_diff + 1e-12)) if sd_diff > 1e-12 else (0.0 if np.isclose(mean_diff, 0.0) else float(np.sign(mean_diff) * 99.0))
 
             if np.allclose(diff, 0.0):
                 p_ttest, p_wilcox = 1.0, 1.0
@@ -370,6 +376,9 @@ def compute_paired_significance(
                 except ValueError:
                     p_wilcox = float("nan")
 
+            # Note: Two-sided Wilcoxon requires n >= 5 to ever achieve p < 0.05 (for n=3 min p = 0.25)
+            wilcox_note = "ok" if len(diff) >= 5 else f"n={len(diff)}<5 (min two-sided Wilcoxon p={2*(0.5**len(diff)):.3f}; use paired-t & Cohen's d)"
+
             results.append(
                 {
                     "strategy": strat,
@@ -378,10 +387,12 @@ def compute_paired_significance(
                     "metric": m,
                     "n_paired_seeds": len(diff),
                     "mean_diff": mean_diff,
+                    "cohens_d": cohens_d,
                     "ci95_low": ci_low,
                     "ci95_high": ci_high,
                     "paired_t_pvalue": p_ttest,
                     "wilcoxon_pvalue": p_wilcox,
+                    "wilcoxon_note": wilcox_note,
                     "significant_005": bool(p_ttest < 0.05),
                 }
             )

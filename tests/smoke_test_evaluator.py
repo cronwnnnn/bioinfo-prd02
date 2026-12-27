@@ -31,10 +31,24 @@ from evaluator.physicochemical import PHYSCHEM_COLUMNS, extract_batch_physchem
 
 def main():
     cfg = load_config()
-    print("[1/5] Loading E. coli recognition splits...")
-    reg_splits = load_ecoli_validity_splits(cfg["data_paths"]["ecoli_reg_dir"], augment_crop_len=50, seed=42)
+    print("[0/5] Checking cross-platform storage routing...")
+    print(f"  splits_dir:      {cfg['output_dirs']['splits_dir']}")
+    print(f"  checkpoints_dir: {cfg['output_dirs']['checkpoints_dir']}")
+    print(f"  eval_results:    {cfg['output_dirs']['eval_results_dir']}")
+
+    print("[1/5] Loading E. coli recognition splits (zero cross-split overlap + [15:65] core window)...")
+    reg_splits = load_ecoli_validity_splits(
+        cfg["data_paths"]["ecoli_reg_dir"],
+        augment_crop_len=50,
+        core_start=int(cfg["sequence"]["reg_core_window_start"]),
+        seed=42,
+    )
     for k, (seqs, labels) in reg_splits.items():
         print(f"  {k}: n={len(seqs)}, pos_rate={labels.mean():.3f}, lens={sorted(set(len(s) for s in seqs))}")
+    tr_full = set(s for s in reg_splits["train"][0] if len(s) > 50)
+    dv_full = set(s for s in reg_splits["dev"][0] if len(s) > 50)
+    te_full = set(s for s in reg_splits["test"][0] if len(s) > 50)
+    assert len(tr_full & dv_full) == 0 and len(tr_full & te_full) == 0 and len(dv_full & te_full) == 0, "Cross-split leakage!"
 
     print("[2/5] Loading E. coli 50bp strength data & verifying 8D physicochemical parity...")
     str_seqs, str_labels, meta = load_ecoli_strength_data(
@@ -74,15 +88,15 @@ def main():
     rng = np.random.default_rng(42)
     run_rows = []
     for strat, boost in [("native_sft", 0.0), ("protgpt2_kl", 0.08)]:
-        for sd in (42, 123, 2026):
+        for sd in (42, 123, 2026, 7, 99):
             sample_seqs = str_seqs[100:140]
             b_df = analyze_batch_promoter_bio(sample_seqs)
             per_seq = pd.DataFrame({
                 "sequence": sample_seqs,
                 "is_valid_alphabet": True,
                 "validity_prob": np.clip(0.75 + boost + rng.normal(0, 0.03, len(sample_seqs)), 0, 1),
-                "proxy_strength": np.clip(0.65 + boost + rng.normal(0, 0.04, len(sample_seqs)), 0, 1),
-                "indep_strength": np.clip(0.63 + boost + rng.normal(0, 0.04, len(sample_seqs)), 0, 1),
+                "proxy_strength": np.clip(0.28 + boost + rng.normal(0, 0.03, len(sample_seqs)), 0, 1),
+                "indep_strength": np.clip(0.27 + boost + rng.normal(0, 0.03, len(sample_seqs)), 0, 1),
                 "indep_strength_std": np.full(len(sample_seqs), 0.02),
                 "gen_time_sec": 12.5,
                 "peak_vram_gb": 1.8,
@@ -92,15 +106,16 @@ def main():
             g_phys, _ = extract_batch_physchem(sample_seqs)
             m, _ = compute_5d_group_metrics(
                 per_seq, train_seqs=str_seqs[:100], ref_physchem=phys_arr, gen_physchem=g_phys,
-                target_strength=meta["p80_norm"], target_level="high"
+                target_strength=meta["p80_norm"], target_level="high",
+                target_tolerance=float(cfg["evaluation"]["target_tolerance"]),
             )
             run_rows.append({"strategy": strat, "backbone": "hyenadna", "seed": sd, "round": 0, "target_level": "high", **m})
 
     run_df = pd.DataFrame(run_rows)
     sum_df = summarize_multi_seed(run_df)
     sig_df = compute_paired_significance(run_df, baseline_strategy="native_sft")
-    print(f"  Summary rows={len(sum_df)}, Significance test rows={len(sig_df)}")
-    assert len(sum_df) == 2 and len(sig_df) > 0
+    print(f"  Summary rows={len(sum_df)}, Significance test rows={len(sig_df)}, cols={sig_df.columns.tolist()}")
+    assert len(sum_df) == 2 and len(sig_df) > 0 and "cohens_d" in sig_df.columns
     print("\nALL EVALUATOR SMOKE TESTS PASSED SUCCESSFULLY!")
 
 

@@ -70,6 +70,7 @@ def main():
     parser.add_argument("--target_strength", type=float, default=None, help="Override numeric target strength in [0,1].")
     parser.add_argument("--batch_size", type=int, default=64)
     parser.add_argument("--skip_glm_oracles", action="store_true", help="Skip loading gLM checkpoints (bio/novelty/indep only).")
+    parser.add_argument("--ppl_model", type=str, default=None, help="Optional causal gLM name to compute sequence perplexity (e.g. LongSafari/hyenadna-small-32k-seqlen-hf).")
     args = parser.parse_args()
 
     os.makedirs(args.output_dir, exist_ok=True)
@@ -118,6 +119,19 @@ def main():
     )
     for col in bio_df.columns:
         full_df[col] = bio_df[col].to_numpy()
+
+    # Optional causal gLM perplexity / naturalness scoring
+    if args.ppl_model:
+        from evaluator.perplexity import CausalGLMPerplexityScorer
+
+        print(f"[Evaluator] Computing gLM sequence perplexity with {args.ppl_model}...")
+        ppl_scorer = CausalGLMPerplexityScorer(model_name=args.ppl_model, batch_size=args.batch_size)
+        nll_arr, ppl_arr = ppl_scorer.score_sequences(all_seqs)
+        full_df["glm_nll"] = nll_arr
+        full_df["glm_perplexity"] = ppl_arr
+    else:
+        full_df["glm_nll"] = np.nan
+        full_df["glm_perplexity"] = np.nan
 
     # Compute 5D metrics per (strategy, backbone, seed, round, target_level)
     group_cols = ["strategy", "backbone", "seed", "round", "target_level"]

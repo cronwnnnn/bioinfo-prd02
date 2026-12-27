@@ -121,8 +121,13 @@ def main():
     use_amp = bool(cfg["training"]["use_amp_fp16"] and device.type == "cuda")
 
     print(f"[Validity Oracle] Device={device}, AMP={use_amp}, Backbone={args.backbone}, Mode={args.tuning_mode}")
-    splits = load_ecoli_validity_splits(args.ecoli_reg_dir, augment_crop_len=50, seed=args.seed)
-    test_50_splits = load_ecoli_validity_splits(args.ecoli_reg_dir, crop_len=50, augment_crop_len=None, seed=args.seed)
+    core_start = int(cfg.get("sequence", {}).get("reg_core_window_start", 15))
+    splits = load_ecoli_validity_splits(
+        args.ecoli_reg_dir, augment_crop_len=50, core_start=core_start, seed=args.seed
+    )
+    test_50_splits = load_ecoli_validity_splits(
+        args.ecoli_reg_dir, crop_len=50, augment_crop_len=None, core_start=core_start, seed=args.seed
+    )
 
     train_loader = DataLoader(SeqClsDataset(*splits["train"]), batch_size=args.batch_size, shuffle=True)
     dev_loader = DataLoader(SeqClsDataset(*splits["dev"]), batch_size=args.batch_size, shuffle=False)

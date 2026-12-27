@@ -1,6 +1,7 @@
 {
   "project": "PRD-02",
-  "random_seeds": [42, 123, 2026],
+  "random_seeds": [42, 123, 2026, 7, 99],
+  "core_seeds_min3": [42, 123, 2026],
   "split_seed": 42,
   "data_paths": {
     "ecoli_reg_dir": "data/promoter/reg_and_gen/Datasets/Escherichia coli",
@@ -13,9 +14,17 @@
     "checkpoints_dir": "artifacts/checkpoints",
     "eval_results_dir": "results/evaluation"
   },
+  "storage": {
+    "prefer_external_large_storage": true,
+    "external_roots": [
+      "/mnt/f/code/cell",
+      "F:/code/cell"
+    ]
+  },
   "sequence": {
     "target_length": 50,
-    "validity_crop_lengths": [50, 81],
+    "reg_core_window_start": 15,
+    "reg_core_window_end": 65,
     "homopolymer_threshold": 6
   },
   "models": {
@@ -24,6 +33,7 @@
     "generator_ar_small": "LongSafari/hyenadna-small-32k-seqlen-hf",
     "generator_mlm_primary": "InstaDeepAI/nucleotide-transformer-v2-250m-multi-species",
     "generator_mlm_small": "InstaDeepAI/nucleotide-transformer-v2-50m-multi-species",
+    "perplexity_model_name": "LongSafari/hyenadna-small-32k-seqlen-hf",
     "validity_lora_r": 8,
     "validity_lora_alpha": 16,
     "strength_lora_r": 8,
@@ -46,8 +56,14 @@
   },
   "evaluation": {
     "validity_threshold": 0.5,
-    "target_tolerance": 0.15,
+    "target_tolerance": 0.05,
     "high_strength_quantile": 0.8,
+    "default_strength_quantiles": {
+      "p20_norm": 0.1542,
+      "p50_norm": 0.2179,
+      "p80_norm": 0.3209,
+      "p90_norm": 0.4003
+    },
     "reward_weights": {
       "validity": 1.0,
       "strength": 1.5,
