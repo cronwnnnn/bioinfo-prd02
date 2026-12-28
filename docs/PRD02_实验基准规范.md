@@ -68,7 +68,7 @@
 
 ---
 
-## 四、开工前群内最后确认的 2 项参数
+## 四、已冻结的生成规模与模型规格
 
-- [ ] 确认每 `(策略 × 种子)` 生成条数 `N`（`500` 或 `1000`）及主实验档位（先跑 `high` 还是 `low / mid / high` 三档全跑）
-- [ ] 确认同阵营锁定规格：成员 B/D 统一 `HyenaDNA-small` 或 `medium`；成员 C 统一 `NT-v2-250m` 或 `50m`
+- [x] **生成规模与主考题**：正式评测每 `(策略 × 种子)` 固定生成 **`N = 500` 条**（DPO 训练内部可每轮采样 1,000 条构偏好对，导出评测统一 500 条）；主实验与 DPO Round 0–4 统一先锁定 **`high (0.7)`** 档（与 17 组对齐三档时按需补跑 `low (-0.9)` 与 `mid (-0.1)`）。
+- [x] **同阵营底座规格锁定**：成员 B & D 统一锁定 **`LongSafari/hyenadna-small-32k-seqlen-hf`**（若 B/D 均有 16GB+ 显卡可共同升级为 `medium-160k`）；成员 C 按显存锁定 **`InstaDeepAI/nucleotide-transformer-v2-250m-multi-species`**（16GB+ 显卡）或 **`50m-multi-species`**（本地 4–8GB 显卡，免下载直接用 `hf_cache`）。

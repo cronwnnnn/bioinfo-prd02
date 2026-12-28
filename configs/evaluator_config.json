@@ -68,6 +68,8 @@
     "early_stop_patience": 5
   },
   "evaluation": {
+    "eval_sample_size": 500,
+    "primary_target_level": "high",
     "legality_threshold": 0.5,
     "bin_edges": {
       "low_mid": -0.9,
