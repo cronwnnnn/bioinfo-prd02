@@ -1,15 +1,29 @@
 # -*- coding: utf-8 -*-
 """
-Data loading, deterministic zero-leakage train/val/test splitting, and team CSV contract utilities.
+Unified data loaders aligned 100% with the frozen Group 17 x Group 18 benchmark package:
+  `G18-PRD-01_数据分类` (matching `configs/w2_judge_freeze.json`).
 
-Key data-audit guarantees:
-1. E. coli recognition splits (81bp) are deduplicated across train/dev/test (0 overlap) and
-   augmented with empirically aligned 50bp core promoter windows [15:65] matching -35/-10 motif
-   positions of the 50bp strength dataset.
-2. E. coli strength dataset (11,884 unique 50bp promoters) uses a frozen 80/10/10 stratified split
-   saved inside the repository (artifacts/splits/, ~70 KB) for team & Group 17 alignment.
-3. Large binary artifacts (model checkpoints, large evaluation dumps) automatically route to
-   F:/code/cell (or /mnt/f/code/cell in WSL) when present, avoiding WSL virtual disk bloat.
+Data Roles & Anti-Leakage Architecture:
+  1. Recognition (Validity, 80/81bp, de-leaked with NW identity >= 0.9 removed):
+     - Train (5 species, n=10,684): 01_训练用/识别数据_5物种_train_dev/<sp>/train.jsonl
+     - Dev   (5 species, n=1,529):  01_训练用/识别数据_5物种_train_dev/<sp>/dev.jsonl
+                                    (also used exclusively for S2 guidance classifier)
+     - Test  (5 species, n=3,094):  02_仅评估用/识别数据_5物种_test/<sp>/test.jsonl
+     - OOD Cross-Species (Baumanii, never trained): 02_仅评估用/跨物种留出_Baumanii/{train,dev,test}.jsonl
+
+  2. Strength Supervision (Yeast GSE135464 proxy domain, 50bp, strictly disjoint 3-way split):
+     - gen_train   (n=53,795): generator SFT/migration + Final Independent Strength Judge training
+                               + Novelty reference pool!
+     - pred_design (n=11,528): Proxy Strength Oracle training ONLY (for S3 rerank / DPLM-2 guidance / DPO)
+     - pred_judge  (n=11,528): Final Strength Judge held-out evaluation ONLY (never trained!)
+     - Target bins (raw yeast scale [-0.9, 2.0]): low=-0.9, mid=-0.1, high=0.7, tol=0.3351210546801682
+
+  3. Negative Control (E. coli 50bp strength, cross-domain sanity check):
+     - 03_负对照_Ecoli强度组/{promoter.npy, gene_expression.npy}
+
+  4. Storage Protection:
+     - Raw datasets and bulky checkpoints (.pt) stay in F:/code/cell (/mnt/f/code/cell in WSL),
+       never bloating WSL virtual disk or Git.
 """
 
 import json
@@ -19,7 +33,6 @@ from typing import Dict, List, Optional, Tuple
 
 import numpy as np
 import pandas as pd
-from sklearn.model_selection import train_test_split
 
 
 VALID_BASES = set("ACGT")
@@ -64,30 +77,34 @@ def is_valid_dna(seq: str) -> bool:
     return len(seq) > 0 and set(seq).issubset(VALID_BASES)
 
 
-def _resolve_project_data_path(rel_or_abs: str, project_root: str) -> str:
+def _resolve_benchmark_path(rel_or_abs: str, project_root: str, storage_cfg: Dict) -> str:
     """
-    Resolve data paths seamlessly across Linux/WSL, Windows, and teammate machines.
+    Resolve paths inside `G18-PRD-01_数据分类` seamlessly across WSL, Windows, and teammate machines.
     Search order:
       1. Already absolute & existing
-      2. Env var PRD02_DATA_DIR
-      3. <project_root>/<rel_or_abs>
-      4. Sibling ../<rel_or_abs> (e.g. F:/code/cell/code -> F:/code/cell/data)
-      5. WSL mount /mnt/f/code/cell/<rel_or_abs> or Windows F:/code/cell/<rel_or_abs>
+      2. Env var PRD02_BENCHMARK_DIR (replacing leading 'G18-PRD-01_数据分类/')
+      3. External roots (/mnt/f/code/cell, F:/code/cell)
+      4. Project root and parent directory of project root
     """
     if os.path.isabs(rel_or_abs) and os.path.exists(rel_or_abs):
         return rel_or_abs
 
     norm_rel = rel_or_abs.replace("\\", "/")
-    sub_after_data = norm_rel[len("data/"):] if norm_rel.startswith("data/") else norm_rel
+    prefix = "G18-PRD-01_数据分类/"
+    sub_path = norm_rel[len(prefix):] if norm_rel.startswith(prefix) else (
+        "" if norm_rel == "G18-PRD-01_数据分类" else norm_rel
+    )
 
     candidates = []
-    env_data = os.environ.get("PRD02_DATA_DIR")
-    if env_data:
-        candidates.append(os.path.join(env_data, sub_after_data))
+    env_dir = os.environ.get("PRD02_BENCHMARK_DIR")
+    if env_dir:
+        candidates.append(os.path.join(env_dir, sub_path) if sub_path else env_dir)
+
+    for ext_root in storage_cfg.get("external_roots", ["/mnt/f/code/cell", "F:/code/cell"]):
+        candidates.append(os.path.join(ext_root, norm_rel))
+
     candidates.append(os.path.join(project_root, norm_rel))
     candidates.append(os.path.join(os.path.dirname(project_root), norm_rel))
-    candidates.append(os.path.join("/mnt/f/code/cell", norm_rel))
-    candidates.append(os.path.join("F:/code/cell", norm_rel))
 
     for cand in candidates:
         if os.path.exists(cand):
@@ -95,18 +112,13 @@ def _resolve_project_data_path(rel_or_abs: str, project_root: str) -> str:
     return os.path.abspath(os.path.join(project_root, norm_rel))
 
 
-def _resolve_output_dir(key: str, rel_or_abs: str, project_root: str, storage_cfg: Dict) -> str:
+def _resolve_output_dir(rel_or_abs: str, project_root: str, storage_cfg: Dict) -> str:
     """
-    Keep small split JSONs (`splits_dir`, ~70 KB) inside project_root so Git shares them cleanly.
-    Route large artifacts (`checkpoints_dir`, `eval_results_dir`) to external storage (e.g. F:/code/cell
-    or /mnt/f/code/cell in WSL) when available to avoid filling WSL disk.
+    Route large artifacts (`checkpoints_dir`, `eval_results_dir`) to F:/code/cell (/mnt/f/code/cell in WSL)
+    when present, avoiding WSL virtual disk bloat.
     """
     if os.path.isabs(rel_or_abs):
         return rel_or_abs
-
-    # Small split files always stay inside the Git repo
-    if key == "splits_dir":
-        return os.path.abspath(os.path.join(project_root, rel_or_abs))
 
     env_out = os.environ.get("PRD02_OUTPUT_DIR")
     if env_out:
@@ -121,252 +133,203 @@ def _resolve_output_dir(key: str, rel_or_abs: str, project_root: str, storage_cf
 
 
 def load_config(config_path: Optional[str] = None) -> Dict:
-    """Load evaluator_config.json and resolve relative data/output paths cross-platform."""
+    """Load evaluator_config.json and resolve all data/output paths cross-platform."""
     project_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
     if config_path is None:
         config_path = os.path.join(project_root, "configs", "evaluator_config.json")
     with open(config_path, "r", encoding="utf-8") as f:
         cfg = json.load(f)
 
+    storage_cfg = cfg.get("storage", {})
     if "data_paths" in cfg:
         cfg["data_paths"] = {
-            k: _resolve_project_data_path(v, project_root)
+            k: _resolve_benchmark_path(v, project_root, storage_cfg)
             for k, v in cfg["data_paths"].items()
         }
-    storage_cfg = cfg.get("storage", {})
     if "output_dirs" in cfg:
         cfg["output_dirs"] = {
-            k: _resolve_output_dir(k, v, project_root, storage_cfg)
+            k: _resolve_output_dir(v, project_root, storage_cfg)
             for k, v in cfg["output_dirs"].items()
         }
     return cfg
 
 
-def _extract_core_window(seq: str, crop_len: int = 50, preferred_start: int = 15) -> str:
-    """
-    Extract empirically aligned 50bp core promoter window from ~81bp recognition sequence.
-    Empirical motif audit on E. coli data:
-      - 81bp positive promoters: -35 box median @ pos 35, -10 box median @ pos 47 ([-60, +20])
-      - 50bp strength promoters: -35 box median @ pos 20, -10 box median @ pos 37
-    Hence [15:65] aligns both boxes almost to the exact nucleotide!
-    """
-    n = len(seq)
-    if n <= crop_len:
-        return seq
-    start = min(preferred_start, n - crop_len)
-    return seq[start : start + crop_len]
+def load_jsonl_records(jsonl_path: str) -> List[Dict]:
+    """Read a UTF-8 JSONL file into a list of dicts."""
+    if not os.path.exists(jsonl_path):
+        raise FileNotFoundError(f"JSONL file not found: {jsonl_path}")
+    records: List[Dict] = []
+    with open(jsonl_path, "r", encoding="utf-8") as f:
+        for line in f:
+            line = line.strip()
+            if not line:
+                continue
+            records.append(json.loads(line))
+    return records
 
 
-def load_ecoli_validity_splits(
-    ecoli_reg_dir: str,
-    crop_len: Optional[int] = None,
-    augment_crop_len: Optional[int] = 50,
+def load_recognition_5species_and_ood(
+    train_dev_dir: str,
+    test_dir: str,
+    baumanii_ood_dir: str,
+    species_list: Optional[List[str]] = None,
+    augment_50bp: bool = False,
     core_start: int = 15,
     seed: int = 42,
-) -> Dict[str, Tuple[List[str], np.ndarray]]:
+) -> Dict[str, Tuple[List[str], np.ndarray, List[str]]]:
     """
-    Load Escherichia coli promoter recognition dataset (train/dev/test.csv) with strict leakage removal:
-    - Removes any train sequences that overlap dev or test (eliminates the 1 official cross-split overlap)
-    - Deduplicates exact duplicates within train/dev
-    - Applies empirically aligned 50bp core promoter window augmentation [15:65] (+ jitter in train)
+    Load Group 17 x Group 18 frozen de-leaked promoter recognition splits (80/81bp):
+      - 'train': 5 training species train.jsonl (n=10,684)
+      - 'dev':   5 training species dev.jsonl   (n=1,529; also used for isolated S2 guidance classifier)
+      - 'test':  5 training species test.jsonl  (n=3,094)
+      - 'ood_baumanii_test': Baumanii held-out test.jsonl (n=580)
+      - 'ood_baumanii_all':  Baumanii all splits combined (n=2,746, never seen in training)
+
+    Returns dict mapping split_name -> (seqs, labels_int64, species_tags).
+    By default preserves native 80/81bp lengths matching w2_judge_freeze (`design_length=81`).
+    Set `augment_50bp=True` only if also evaluating 50bp candidate sequences with the same classifier.
     """
-    rng = random.Random(seed)
-    raw_dfs = {}
-    for split_name in ("train", "dev", "test"):
-        csv_path = os.path.join(ecoli_reg_dir, f"{split_name}.csv")
-        if not os.path.exists(csv_path):
-            raise FileNotFoundError(f"Missing recognition split file: {csv_path}")
-        df = pd.read_csv(csv_path)
-        df["seq_clean"] = df["seq"].map(clean_dna_sequence)
-        df = df[df["seq_clean"].map(is_valid_dna)].copy()
-        raw_dfs[split_name] = df
+    if species_list is None:
+        species_list = [
+            "Bacillus subtilis",
+            "Bradyrhizobium",
+            "Diphtheria",
+            "Escherichia coli",
+            "Staphylococcus",
+        ]
 
-    # Strict anti-leakage deduplication: keep test intact, remove test overlaps from dev, remove dev/test from train
-    test_set = set(raw_dfs["test"]["seq_clean"])
-    raw_dfs["dev"] = raw_dfs["dev"][~raw_dfs["dev"]["seq_clean"].isin(test_set)].drop_duplicates(subset=["seq_clean"])
-    heldout_set = test_set | set(raw_dfs["dev"]["seq_clean"])
-    raw_dfs["train"] = raw_dfs["train"][~raw_dfs["train"]["seq_clean"].isin(heldout_set)].drop_duplicates(subset=["seq_clean"])
-
-    splits: Dict[str, Tuple[List[str], np.ndarray]] = {}
-    for split_name in ("train", "dev", "test"):
-        df = raw_dfs[split_name]
+    def _collect(file_entries: List[Tuple[str, str]], add_50bp: bool) -> Tuple[List[str], np.ndarray, List[str]]:
         seqs: List[str] = []
         labels: List[int] = []
-
-        for seq, raw_lbl in zip(df["seq_clean"], df["label"]):
-            lbl = int(raw_lbl)
-            if crop_len is not None and len(seq) > crop_len:
-                if split_name == "train":
-                    max_s = len(seq) - crop_len
-                    lo = max(0, min(core_start - 5, max_s))
-                    hi = max(lo, min(core_start + 5, max_s))
-                    start = rng.randint(lo, hi)
-                    seqs.append(seq[start : start + crop_len])
-                else:
-                    seqs.append(_extract_core_window(seq, crop_len=crop_len, preferred_start=core_start))
-                labels.append(lbl)
-            else:
+        sp_tags: List[str] = []
+        for sp_name, fp in file_entries:
+            for rec in load_jsonl_records(fp):
+                seq = clean_dna_sequence(rec["seq"])
+                if not is_valid_dna(seq):
+                    continue
+                lbl = int(rec["label"])
+                sp = str(rec.get("species", sp_name))
                 seqs.append(seq)
                 labels.append(lbl)
-                if augment_crop_len is not None and len(seq) > augment_crop_len:
-                    core_50 = _extract_core_window(seq, crop_len=augment_crop_len, preferred_start=core_start)
-                    seqs.append(core_50)
+                sp_tags.append(sp)
+                if add_50bp and len(seq) > 50:
+                    s0 = min(core_start, len(seq) - 50)
+                    seqs.append(seq[s0 : s0 + 50])
                     labels.append(lbl)
-                    if split_name == "train":
-                        # Add one jittered 50bp window around the core region for positional robustness
-                        max_s = len(seq) - augment_crop_len
-                        lo = max(0, min(core_start - 8, max_s))
-                        hi = max(lo, min(core_start + 8, max_s))
-                        j_start = rng.randint(lo, hi)
-                        jitter_50 = seq[j_start : j_start + augment_crop_len]
-                        if jitter_50 != core_50:
-                            seqs.append(jitter_50)
-                            labels.append(lbl)
+                    sp_tags.append(sp)
+        return seqs, np.asarray(labels, dtype=np.int64), sp_tags
 
-        splits[split_name] = (seqs, np.asarray(labels, dtype=np.int64))
+    train_files = [(sp, os.path.join(train_dev_dir, sp, "train.jsonl")) for sp in species_list]
+    dev_files = [(sp, os.path.join(train_dev_dir, sp, "dev.jsonl")) for sp in species_list]
+    test_files = [(sp, os.path.join(test_dir, sp, "test.jsonl")) for sp in species_list]
 
-    return splits
+    ood_test_files = [("Baumanii", os.path.join(baumanii_ood_dir, "test.jsonl"))]
+    ood_all_files = [
+        ("Baumanii", os.path.join(baumanii_ood_dir, fn))
+        for fn in ("train.jsonl", "dev.jsonl", "test.jsonl")
+    ]
+
+    return {
+        "train": _collect(train_files, add_50bp=augment_50bp),
+        "dev": _collect(dev_files, add_50bp=augment_50bp),
+        "test": _collect(test_files, add_50bp=False),
+        "ood_baumanii_test": _collect(ood_test_files, add_50bp=False),
+        "ood_baumanii_all": _collect(ood_all_files, add_50bp=False),
+    }
 
 
-def load_ecoli_strength_data(
-    promoter_npy: str,
-    expr_npy: str,
-    seq_length: int = 50,
-) -> Tuple[List[str], np.ndarray, Dict[str, float]]:
+def load_yeast_strength_jsonl(jsonl_path: str) -> Tuple[List[str], np.ndarray, List[str], Dict[str, float]]:
     """
-    Load E. coli 50bp promoter strength dataset matching strenth/src/dnabert/predict_dnabert.py:
-    - Filters to valid unique ACGT sequences of exact seq_length (11,884 unique sequences verified).
-    - Applies log10 transform and min-max scales labels to [0, 1].
+    Load one of the three mutually-disjoint yeast GSE135464 strength splits (50bp, raw strength in [-0.9, 2.0]):
+      - gen_train   (53,795)
+      - pred_design (11,528)
+      - pred_judge  (11,528)
+
+    Returns: (seqs, strengths_float32, bins_list, stats_dict)
+    """
+    seqs: List[str] = []
+    strengths: List[float] = []
+    bins: List[str] = []
+
+    for rec in load_jsonl_records(jsonl_path):
+        seq = clean_dna_sequence(rec["seq"])
+        if not is_valid_dna(seq):
+            continue
+        val = float(rec["strength"])
+        if np.isnan(val) or np.isinf(val):
+            continue
+        seqs.append(seq)
+        strengths.append(val)
+        bins.append(str(rec.get("bin", "")))
+
+    arr = np.asarray(strengths, dtype=np.float32)
+    stats = {
+        "n": len(seqs),
+        "mean": float(np.mean(arr)),
+        "std": float(np.std(arr)),
+        "min": float(np.min(arr)),
+        "max": float(np.max(arr)),
+        "p20": float(np.percentile(arr, 20)),
+        "p50": float(np.percentile(arr, 50)),
+        "p80": float(np.percentile(arr, 80)),
+    }
+    return seqs, arr, bins, stats
+
+
+def load_yeast_strength_three_way(cfg: Dict, verify_disjoint: bool = True) -> Dict[str, Dict]:
+    """
+    Load all three frozen yeast strength splits and optionally verify 0 pairwise sequence overlap:
+      - 'gen_train'   (53,795): generator training + Final Judge training + Novelty reference
+      - 'pred_design' (11,528): Proxy Oracle training ONLY (for guidance / rerank / DPO)
+      - 'pred_judge'  (11,528): Final Judge evaluation ONLY (never trained!)
+    """
+    paths = cfg["data_paths"]
+    out = {}
+    for key, path_key in (
+        ("gen_train", "strength_gen_train_jsonl"),
+        ("pred_design", "strength_pred_design_jsonl"),
+        ("pred_judge", "strength_pred_judge_jsonl"),
+    ):
+        seqs, y, bins, stats = load_yeast_strength_jsonl(paths[path_key])
+        out[key] = {"seqs": seqs, "strengths": y, "bins": bins, "stats": stats, "path": paths[path_key]}
+
+    if verify_disjoint:
+        s_gt = set(out["gen_train"]["seqs"])
+        s_pd = set(out["pred_design"]["seqs"])
+        s_pj = set(out["pred_judge"]["seqs"])
+        ov_gt_pd = len(s_gt & s_pd)
+        ov_gt_pj = len(s_gt & s_pj)
+        ov_pd_pj = len(s_pd & s_pj)
+        if ov_gt_pd > 0 or ov_gt_pj > 0 or ov_pd_pj > 0:
+            raise AssertionError(
+                f"Strength 3-way split leakage detected! overlaps: "
+                f"gen_train&pred_design={ov_gt_pd}, gen_train&pred_judge={ov_gt_pj}, pred_design&pred_judge={ov_pd_pj}"
+            )
+    return out
+
+
+def load_ecoli_negative_control(promoter_npy: str, expr_npy: str) -> Tuple[List[str], np.ndarray]:
+    """
+    Load `03_负对照_Ecoli强度组` (11,884 x 50bp) for cross-domain negative control evaluation.
+    Returns (seqs, log10_expr_float32).
     """
     promoters = np.load(promoter_npy, allow_pickle=True)
     expressions = np.load(expr_npy, allow_pickle=True)
-
     seqs: List[str] = []
-    raw_scores: List[float] = []
-    seen = set()
-
-    for raw_seq, raw_val in zip(promoters, expressions):
-        seq = clean_dna_sequence(raw_seq)
-        if len(seq) != seq_length or not is_valid_dna(seq) or seq in seen:
+    vals: List[float] = []
+    for raw_s, raw_v in zip(promoters, expressions):
+        s = clean_dna_sequence(raw_s)
+        if len(s) != 50 or not is_valid_dna(s):
             continue
         try:
-            val = float(raw_val)
+            v = float(raw_v)
         except (TypeError, ValueError):
             continue
-        if np.isnan(val) or np.isinf(val) or val <= 0.0:
+        if np.isnan(v) or np.isinf(v) or v <= 0.0:
             continue
-        seen.add(seq)
-        seqs.append(seq)
-        raw_scores.append(val)
-
-    if not seqs:
-        raise ValueError(f"No valid {seq_length}bp strength records loaded from {promoter_npy}")
-
-    log_scores = np.log10(np.asarray(raw_scores, dtype=np.float64))
-    s_min = float(np.min(log_scores))
-    s_max = float(np.max(log_scores))
-    norm_labels = (log_scores - s_min) / (s_max - s_min + 1e-12)
-
-    meta = {
-        "n_total": len(seqs),
-        "seq_length": seq_length,
-        "normalization": "log10_minmax_global_matching_course_ref",
-        "raw_expr_min": float(np.min(raw_scores)),
-        "raw_expr_median": float(np.median(raw_scores)),
-        "raw_expr_p80": float(np.percentile(raw_scores, 80)),
-        "raw_expr_max": float(np.max(raw_scores)),
-        "log10_min": s_min,
-        "log10_max": s_max,
-        "p10_norm": float(np.percentile(norm_labels, 10)),
-        "p20_norm": float(np.percentile(norm_labels, 20)),
-        "p40_norm": float(np.percentile(norm_labels, 40)),
-        "p50_norm": float(np.percentile(norm_labels, 50)),
-        "p60_norm": float(np.percentile(norm_labels, 60)),
-        "p80_norm": float(np.percentile(norm_labels, 80)),
-        "p90_norm": float(np.percentile(norm_labels, 90)),
-        "p95_norm": float(np.percentile(norm_labels, 95)),
-        "mean_norm": float(np.mean(norm_labels)),
-        "std_norm": float(np.std(norm_labels)),
-    }
-    return seqs, norm_labels.astype(np.float32), meta
-
-
-def get_or_create_strength_split(
-    promoter_npy: str,
-    expr_npy: str,
-    splits_dir: str,
-    seq_length: int = 50,
-    seed: int = 42,
-    val_ratio: float = 0.10,
-    test_ratio: float = 0.10,
-) -> Dict:
-    """
-    Create or load a FROZEN 80/10/10 train/val/test split for E. coli strength data.
-    Guarantees zero data leakage across Proxy Oracle, Independent Evaluator, and PRD-01/PRD-02.
-    """
-    os.makedirs(splits_dir, exist_ok=True)
-    split_file = os.path.join(splits_dir, f"ecoli_strength_len{seq_length}_seed{seed}.json")
-
-    seqs, labels, meta = load_ecoli_strength_data(promoter_npy, expr_npy, seq_length=seq_length)
-
-    if os.path.exists(split_file):
-        with open(split_file, "r", encoding="utf-8") as f:
-            split_obj = json.load(f)
-        if split_obj.get("meta", {}).get("n_total") == len(seqs):
-            return {
-                "seqs": seqs,
-                "labels": labels,
-                "meta": split_obj["meta"],
-                "train_idx": np.asarray(split_obj["train_idx"], dtype=np.int64),
-                "val_idx": np.asarray(split_obj["val_idx"], dtype=np.int64),
-                "test_idx": np.asarray(split_obj["test_idx"], dtype=np.int64),
-                "split_file": split_file,
-            }
-
-    indices = np.arange(len(seqs))
-    bins = pd.qcut(labels, q=10, labels=False, duplicates="drop")
-    train_idx, temp_idx = train_test_split(
-        indices,
-        test_size=(val_ratio + test_ratio),
-        random_state=seed,
-        stratify=bins,
-    )
-    rel_test = test_ratio / (val_ratio + test_ratio)
-    val_idx, test_idx = train_test_split(
-        temp_idx,
-        test_size=rel_test,
-        random_state=seed,
-        stratify=bins[temp_idx],
-    )
-
-    # Also record train-only log10 min/max for transparency on scaling audit
-    train_norm_vals = labels[train_idx]
-    meta["train_size"] = int(len(train_idx))
-    meta["val_size"] = int(len(val_idx))
-    meta["test_size"] = int(len(test_idx))
-    meta["train_p20_norm"] = float(np.percentile(train_norm_vals, 20))
-    meta["train_p50_norm"] = float(np.percentile(train_norm_vals, 50))
-    meta["train_p80_norm"] = float(np.percentile(train_norm_vals, 80))
-
-    payload = {
-        "seed": seed,
-        "meta": meta,
-        "train_idx": train_idx.tolist(),
-        "val_idx": val_idx.tolist(),
-        "test_idx": test_idx.tolist(),
-    }
-    with open(split_file, "w", encoding="utf-8") as f:
-        json.dump(payload, f, indent=2, ensure_ascii=False)
-
-    return {
-        "seqs": seqs,
-        "labels": labels,
-        "meta": meta,
-        "train_idx": train_idx,
-        "val_idx": val_idx,
-        "test_idx": test_idx,
-        "split_file": split_file,
-    }
+        seqs.append(s)
+        vals.append(np.log10(v))
+    return seqs, np.asarray(vals, dtype=np.float32)
 
 
 def load_generated_csv(csv_path: str) -> pd.DataFrame:

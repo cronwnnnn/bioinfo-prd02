@@ -1,20 +1,23 @@
 # -*- coding: utf-8 -*-
 """
-Train and freeze BOTH Strength Oracles on the exact same frozen 80/10/10 E. coli split:
+Train and freeze BOTH Strength Oracles strictly aligned with `G18-PRD-01_数据分类`
+(Yeast GSE135464 proxy domain, 3-way zero-overlap split):
 
-1. Proxy Oracle A (`proxy`):
-   - Pretrained gLM (DNABERT-2-117M + LoRA) + MLP Regressor
-   - Trained with MSE + 0.3 * Pearson Correlation Loss (consistent with course strenth/src/dnabert)
-   - Used during Guided Diffusion / DPO preference construction
+1. Proxy Strength Oracle A (`--which proxy`):
+   - Trained STRICTLY on `pred_design` (n=11,528; 90/10 internal train/val split)
+   - ZERO sequence overlap with `gen_train` (53,795) and `pred_judge` (11,528)!
+   - Used ONLY during generation / S3 rerank / DPLM-2 guidance / DPO preference scoring!
+   - Backbone: pretrained gLM (`DNABERT-2-117M` / `NT-v2-50m` + LoRA) or `fast_conv` for offline test.
 
-2. Independent Evaluator B (`independent`):
-   - 3-seed Ensemble of HeterogeneousConvBiGRUPhysRegressor (Multi-scale Motif CNN + BiGRU + 8D Physicochemical)
-   - 100% architecturally orthogonal to gLM/DNABERT-2
-   - Strictly held out from generation/DPO training to catch Reward Hacking!
+2. Independent Final Strength Judge B (`--which independent`):
+   - Trained STRICTLY on `gen_train` (n=53,795; 90/10 stratified internal train/val split)
+   - Architecture: 3-seed Ensemble of HeterogeneousConvBiGRUPhysRegressor (completely orthogonal to gLM!)
+   - Evaluated STRICTLY on held-out `pred_judge` (n=11,528) with 1,000x Bootstrap 95% CI for PCC/Spearman
+   - Also audits cross-domain negative control on `03_负对照_Ecoli强度组` (11,884 E. coli promoters)
+     to document the domain gap transparently!
 
-Usage:
-  python evaluator/train_strength_oracles.py --which both
-  python evaluator/train_strength_oracles.py --which independent   # fast offline run
+Storage note:
+  All checkpoints automatically save to `F:/code/cell/artifacts/checkpoints/` (`/mnt/f/code/cell/...` in WSL).
 """
 
 import argparse
@@ -30,12 +33,18 @@ import torch
 import torch.nn as nn
 from scipy.stats import pearsonr, spearmanr
 from sklearn.metrics import mean_absolute_error, mean_squared_error, r2_score
+from sklearn.model_selection import train_test_split
 from sklearn.preprocessing import StandardScaler
 from torch.utils.data import DataLoader, Dataset
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-from evaluator.data_utils import get_or_create_strength_split, load_config, set_global_seed
+from evaluator.data_utils import (
+    load_config,
+    load_ecoli_negative_control,
+    load_yeast_strength_three_way,
+    set_global_seed,
+)
 from evaluator.models import (
     GLMStrengthRegressor,
     HeterogeneousConvBiGRUPhysRegressor,
@@ -61,25 +70,39 @@ class SeqRegDataset(Dataset):
         return self.seqs[idx], self.physchem[idx], self.labels[idx]
 
 
-def compute_reg_metrics(y_true: np.ndarray, y_pred: np.ndarray) -> Dict[str, float]:
+def compute_reg_metrics(y_true: np.ndarray, y_pred: np.ndarray, with_bootstrap: bool = False, seed: int = 42) -> Dict[str, float]:
     y_true = np.asarray(y_true, dtype=np.float64)
     y_pred = np.asarray(y_pred, dtype=np.float64)
     mse = float(mean_squared_error(y_true, y_pred))
     mae = float(mean_absolute_error(y_true, y_pred))
     rmse = float(np.sqrt(mse))
     r2 = float(r2_score(y_true, y_pred))
-    p_r = float(pearsonr(y_true, y_pred)[0]) if np.std(y_pred) > 1e-8 else 0.0
-    s_rho = float(spearmanr(y_true, y_pred)[0]) if np.std(y_pred) > 1e-8 else 0.0
-    return {
+    p_r = float(pearsonr(y_true, y_pred)[0]) if np.std(y_pred) > 1e-8 and np.std(y_true) > 1e-8 else 0.0
+    s_rho = float(spearmanr(y_true, y_pred)[0]) if np.std(y_pred) > 1e-8 and np.std(y_true) > 1e-8 else 0.0
+    out = {
+        "n": int(len(y_true)),
         "pearson_r": p_r,
         "spearman_rho": s_rho,
         "rmse": rmse,
         "mae": mae,
         "r2": r2,
     }
+    if with_bootstrap and len(y_true) >= 100:
+        rng = np.random.default_rng(seed)
+        n = len(y_true)
+        boot_pcc = []
+        for _ in range(1000):
+            idx = rng.integers(0, n, size=n)
+            yt, yp = y_true[idx], y_pred[idx]
+            if np.std(yp) > 1e-8 and np.std(yt) > 1e-8:
+                boot_pcc.append(float(np.corrcoef(yt, yp)[0, 1]))
+        if boot_pcc:
+            out["pearson_ci95_low"] = float(np.percentile(boot_pcc, 2.5))
+            out["pearson_ci95_high"] = float(np.percentile(boot_pcc, 97.5))
+    return out
 
 
-def eval_glm_regressor(model, loader, tokenizer, device, use_amp: bool) -> Tuple[Dict[str, float], np.ndarray]:
+def eval_glm_regressor(model, loader, tokenizer, device, use_amp: bool, with_bootstrap: bool = False) -> Tuple[Dict[str, float], np.ndarray]:
     model.eval()
     preds, targets = [], []
     with torch.no_grad():
@@ -93,10 +116,10 @@ def eval_glm_regressor(model, loader, tokenizer, device, use_amp: bool) -> Tuple
             targets.append(y.numpy())
     preds_arr = np.concatenate(preds)
     targets_arr = np.concatenate(targets)
-    return compute_reg_metrics(targets_arr, preds_arr), preds_arr
+    return compute_reg_metrics(targets_arr, preds_arr, with_bootstrap=with_bootstrap), preds_arr
 
 
-def eval_indep_regressor(model, loader, device, seq_len: int = 50) -> Tuple[Dict[str, float], np.ndarray]:
+def eval_indep_regressor(model, loader, device, seq_len: int = 50, with_bootstrap: bool = False) -> Tuple[Dict[str, float], np.ndarray]:
     model.eval()
     preds, targets = [], []
     with torch.no_grad():
@@ -108,25 +131,35 @@ def eval_indep_regressor(model, loader, device, seq_len: int = 50) -> Tuple[Dict
             targets.append(y.numpy())
     preds_arr = np.concatenate(preds)
     targets_arr = np.concatenate(targets)
-    return compute_reg_metrics(targets_arr, preds_arr), preds_arr
+    return compute_reg_metrics(targets_arr, preds_arr, with_bootstrap=with_bootstrap), preds_arr
 
 
-def train_proxy_glm(split_data: Dict, cfg: Dict, args, device, use_amp: bool) -> Dict:
+def train_proxy_on_pred_design(three_way: Dict, cfg: Dict, args, device, use_amp: bool) -> Dict:
+    """Train Proxy Strength Oracle A strictly on `pred_design` (n=11,528), disjoint from gen_train & pred_judge."""
     out_dir = os.path.join(args.output_dir, "proxy_strength_glm")
     os.makedirs(out_dir, exist_ok=True)
     set_global_seed(args.seed)
 
-    seqs = split_data["seqs"]
-    labels = split_data["labels"]
-    train_seqs = [seqs[i] for i in split_data["train_idx"]]
-    val_seqs = [seqs[i] for i in split_data["val_idx"]]
-    test_seqs = [seqs[i] for i in split_data["test_idx"]]
+    pd_seqs = three_way["pred_design"]["seqs"]
+    pd_y = three_way["pred_design"]["strengths"]
+    pd_bins = three_way["pred_design"]["bins"]
 
-    train_loader = DataLoader(SeqRegDataset(train_seqs, labels[split_data["train_idx"]]), batch_size=args.glm_batch_size, shuffle=True)
-    val_loader = DataLoader(SeqRegDataset(val_seqs, labels[split_data["val_idx"]]), batch_size=args.glm_batch_size, shuffle=False)
-    test_loader = DataLoader(SeqRegDataset(test_seqs, labels[split_data["test_idx"]]), batch_size=args.glm_batch_size, shuffle=False)
+    idx = np.arange(len(pd_seqs))
+    tr_i, va_i = train_test_split(idx, test_size=0.10, random_state=args.seed, stratify=pd_bins)
 
-    print(f"\n[Proxy Strength Oracle A] Loading {args.base_model} (mode={args.tuning_mode})...")
+    train_seqs = [pd_seqs[i] for i in tr_i]
+    val_seqs = [pd_seqs[i] for i in va_i]
+    judge_seqs = three_way["pred_judge"]["seqs"]
+    judge_y = three_way["pred_judge"]["strengths"]
+
+    train_loader = DataLoader(SeqRegDataset(train_seqs, pd_y[tr_i]), batch_size=args.glm_batch_size, shuffle=True)
+    val_loader = DataLoader(SeqRegDataset(val_seqs, pd_y[va_i]), batch_size=args.glm_batch_size, shuffle=False)
+    judge_loader = DataLoader(SeqRegDataset(judge_seqs, judge_y), batch_size=args.glm_batch_size, shuffle=False)
+
+    print(
+        f"\n[Proxy Strength Oracle A (trained ONLY on pred_design n={len(train_seqs)}, val={len(val_seqs)})] "
+        f"Loading {args.base_model} (mode={args.tuning_mode})..."
+    )
     encoder, tokenizer = load_glm_encoder_and_tokenizer(
         model_name=args.base_model,
         tuning_mode=args.tuning_mode,
@@ -176,7 +209,7 @@ def train_proxy_glm(split_data: Dict, cfg: Dict, args, device, use_amp: bool) ->
         val_m, _ = eval_glm_regressor(model, val_loader, tokenizer, device, use_amp)
         score = 0.5 * (val_m["pearson_r"] + val_m["spearman_rho"])
         print(
-            f"[Proxy] Ep {epoch:02d}/{args.glm_epochs} | loss={np.mean(losses):.4f} | "
+            f"[Proxy pred_design] Ep {epoch:02d}/{args.glm_epochs} | loss={np.mean(losses):.4f} | "
             f"val_r={val_m['pearson_r']:.4f} | val_rho={val_m['spearman_rho']:.4f} | val_rmse={val_m['rmse']:.4f}"
         )
         if score > best_score:
@@ -191,77 +224,86 @@ def train_proxy_glm(split_data: Dict, cfg: Dict, args, device, use_amp: bool) ->
 
     model.load_state_dict(best_state)
     val_metrics, _ = eval_glm_regressor(model, val_loader, tokenizer, device, use_amp)
-    test_metrics, _ = eval_glm_regressor(model, test_loader, tokenizer, device, use_amp)
+    judge_audit, _ = eval_glm_regressor(model, judge_loader, tokenizer, device, use_amp, with_bootstrap=True)
 
     ckpt_path = os.path.join(out_dir, "proxy_strength_model.pt")
     torch.save(
         {
             "arch": "glm",
+            "trained_on": "pred_design",
             "base_model": args.base_model,
             "tuning_mode": args.tuning_mode,
             "lora_r": cfg["models"]["strength_lora_r"],
             "lora_alpha": cfg["models"]["strength_lora_alpha"],
             "hidden_size": int(encoder.config.hidden_size),
-            "strength_meta": split_data["meta"],
+            "bin_target": cfg["evaluation"]["bin_target"],
+            "tol": cfg["evaluation"]["target_tolerance"],
             "state_dict": model.state_dict(),
         },
         ckpt_path,
     )
     report = {
+        "trained_on": "pred_design (11,528, disjoint from gen_train & pred_judge)",
         "base_model": args.base_model,
         "tuning_mode": args.tuning_mode,
         "train_seconds": round(time.time() - t0, 2),
         "val_metrics": val_metrics,
-        "test_metrics": test_metrics,
+        "pred_judge_audit_metrics": judge_audit,
         "checkpoint_path": ckpt_path,
     }
     with open(os.path.join(out_dir, "proxy_meta.json"), "w", encoding="utf-8") as f:
         json.dump(report, f, indent=2, ensure_ascii=False)
-    print(f"[Proxy Oracle A] Frozen! Test metrics: {test_metrics}")
+    print(f"[Proxy Oracle A] Frozen! pred_judge audit: {judge_audit}")
     return report
 
 
-def train_independent_ensemble(split_data: Dict, cfg: Dict, args, device) -> Dict:
+def train_independent_judge_on_gen_train(three_way: Dict, cfg: Dict, args, device) -> Dict:
+    """
+    Train Independent Final Strength Judge B strictly on `gen_train` (n=53,795) and evaluate
+    strictly on held-out `pred_judge` (n=11,528) + E. coli cross-domain negative control.
+    """
     out_dir = os.path.join(args.output_dir, "independent_strength_ensemble")
     os.makedirs(out_dir, exist_ok=True)
 
-    seqs = split_data["seqs"]
-    labels = split_data["labels"]
-    seq_len = split_data["meta"]["seq_length"]
+    gt_seqs = three_way["gen_train"]["seqs"]
+    gt_y = three_way["gen_train"]["strengths"]
+    gt_bins = three_way["gen_train"]["bins"]
+    pj_seqs = three_way["pred_judge"]["seqs"]
+    pj_y = three_way["pred_judge"]["strengths"]
+    seq_len = int(cfg["sequence"]["strength_train_length"])
 
-    print("\n[Independent Evaluator B] Computing 8D physicochemical features for E. coli dataset...")
-    all_phys, _ = extract_batch_physchem(seqs)
+    print(f"\n[Independent Final Judge B] Computing 8D physicochemical features (gen_train={len(gt_seqs)}, pred_judge={len(pj_seqs)})...")
+    gt_phys, _ = extract_batch_physchem(gt_seqs)
+    pj_phys, _ = extract_batch_physchem(pj_seqs)
 
-    train_idx = split_data["train_idx"]
-    val_idx = split_data["val_idx"]
-    test_idx = split_data["test_idx"]
+    idx = np.arange(len(gt_seqs))
+    tr_i, va_i = train_test_split(idx, test_size=0.10, random_state=args.seed, stratify=gt_bins)
 
-    # Fit StandardScaler STRICTLY on train_idx to guarantee zero data leakage
+    # Fit StandardScaler STRICTLY on gen_train training fold
     scaler = StandardScaler()
-    train_phys = scaler.fit_transform(all_phys[train_idx])
-    val_phys = scaler.transform(all_phys[val_idx])
-    test_phys = scaler.transform(all_phys[test_idx])
+    tr_phys = scaler.fit_transform(gt_phys[tr_i])
+    va_phys = scaler.transform(gt_phys[va_i])
+    pj_phys_norm = scaler.transform(pj_phys)
 
-    train_seqs = [seqs[i] for i in train_idx]
-    val_seqs = [seqs[i] for i in val_idx]
-    test_seqs = [seqs[i] for i in test_idx]
+    train_seqs = [gt_seqs[i] for i in tr_i]
+    val_seqs = [gt_seqs[i] for i in va_i]
 
-    val_loader = DataLoader(SeqRegDataset(val_seqs, labels[val_idx], val_phys), batch_size=args.indep_batch_size, shuffle=False)
-    test_loader = DataLoader(SeqRegDataset(test_seqs, labels[test_idx], test_phys), batch_size=args.indep_batch_size, shuffle=False)
+    val_loader = DataLoader(SeqRegDataset(val_seqs, gt_y[va_i], va_phys), batch_size=args.indep_batch_size, shuffle=False)
+    judge_loader = DataLoader(SeqRegDataset(pj_seqs, pj_y, pj_phys_norm), batch_size=args.indep_batch_size, shuffle=False)
 
     ensemble_seeds = cfg["models"]["independent_ensemble_seeds"]
     mse_fn = nn.MSELoss()
     corr_w = cfg["training"]["corr_loss_weight"]
 
     val_preds_list = []
-    test_preds_list = []
+    judge_preds_list = []
     member_reports = []
     t0 = time.time()
 
     for m_seed in ensemble_seeds:
         set_global_seed(m_seed)
         train_loader = DataLoader(
-            SeqRegDataset(train_seqs, labels[train_idx], train_phys),
+            SeqRegDataset(train_seqs, gt_y[tr_i], tr_phys),
             batch_size=args.indep_batch_size,
             shuffle=True,
         )
@@ -273,7 +315,7 @@ def train_independent_ensemble(split_data: Dict, cfg: Dict, args, device) -> Dic
         best_state = None
         no_improve = 0
 
-        print(f"\n--- Training Independent Member (seed={m_seed}) ---")
+        print(f"\n--- Training Independent Judge Member (seed={m_seed}, gen_train={len(train_seqs)}) ---")
         for epoch in range(1, args.indep_epochs + 1):
             model.train()
             losses = []
@@ -310,57 +352,84 @@ def train_independent_ensemble(split_data: Dict, cfg: Dict, args, device) -> Dic
 
         model.load_state_dict(best_state)
         vm, vp = eval_indep_regressor(model, val_loader, device, seq_len=seq_len)
-        tm, tp = eval_indep_regressor(model, test_loader, device, seq_len=seq_len)
+        jm, jp = eval_indep_regressor(model, judge_loader, device, seq_len=seq_len)
         val_preds_list.append(vp)
-        test_preds_list.append(tp)
+        judge_preds_list.append(jp)
 
         ckpt_file = os.path.join(out_dir, f"indep_member_seed{m_seed}.pt")
         torch.save(
             {
                 "arch": "conv_bigru_physchem",
+                "trained_on": "gen_train",
                 "seed": m_seed,
                 "seq_len": seq_len,
                 "physchem_mean": scaler.mean_.tolist(),
                 "physchem_scale": scaler.scale_.tolist(),
-                "strength_meta": split_data["meta"],
+                "bin_target": cfg["evaluation"]["bin_target"],
+                "tol": cfg["evaluation"]["target_tolerance"],
                 "state_dict": model.state_dict(),
             },
             ckpt_file,
         )
-        member_reports.append({"seed": m_seed, "val_metrics": vm, "test_metrics": tm, "checkpoint": ckpt_file})
+        member_reports.append({"seed": m_seed, "val_metrics": vm, "pred_judge_metrics": jm, "checkpoint": ckpt_file})
 
-    ens_val_metrics = compute_reg_metrics(labels[val_idx], np.mean(val_preds_list, axis=0))
-    ens_test_metrics = compute_reg_metrics(labels[test_idx], np.mean(test_preds_list, axis=0))
+    ens_val_metrics = compute_reg_metrics(gt_y[va_i], np.mean(val_preds_list, axis=0))
+    ens_judge_metrics = compute_reg_metrics(pj_y, np.mean(judge_preds_list, axis=0), with_bootstrap=True)
 
-    # Save reference physicochemical distribution of real training promoters for Wasserstein/KS checks
-    ref_phys_path = os.path.join(out_dir, "real_train_physchem.npy")
-    np.save(ref_phys_path, all_phys[train_idx])
+    # Cross-domain negative control audit on E. coli strength dataset (expected PCC ~ 0)
+    ecoli_neg_metrics = None
+    ec_p = cfg["data_paths"].get("neg_ctrl_ecoli_promoter_npy")
+    ec_e = cfg["data_paths"].get("neg_ctrl_ecoli_expr_npy")
+    if ec_p and ec_e and os.path.exists(ec_p) and os.path.exists(ec_e):
+        ec_seqs, ec_y = load_ecoli_negative_control(ec_p, ec_e)
+        ec_phys, _ = extract_batch_physchem(ec_seqs)
+        ec_loader = DataLoader(
+            SeqRegDataset(ec_seqs, ec_y, scaler.transform(ec_phys)),
+            batch_size=args.indep_batch_size,
+            shuffle=False,
+        )
+        ec_preds = []
+        for rep in member_reports:
+            ck = torch.load(rep["checkpoint"], map_location=device, weights_only=False)
+            m = HeterogeneousConvBiGRUPhysRegressor(physchem_dim=8).to(device)
+            m.load_state_dict(ck["state_dict"])
+            _, ep = eval_indep_regressor(m, ec_loader, device, seq_len=50)
+            ec_preds.append(ep)
+        ecoli_neg_metrics = compute_reg_metrics(ec_y, np.mean(ec_preds, axis=0))
+        print(f"[Negative Control E. coli n={len(ec_seqs)}] Yeast Judge cross-domain PCC={ecoli_neg_metrics['pearson_r']:.4f}, Spearman={ecoli_neg_metrics['spearman_rho']:.4f}")
+
+    ref_phys_path = os.path.join(out_dir, "real_gen_train_physchem.npy")
+    np.save(ref_phys_path, gt_phys)
 
     report = {
         "arch": "HeterogeneousConvBiGRUPhysRegressor_Ensemble",
+        "trained_on": "gen_train (53,795)",
+        "evaluated_on": "pred_judge (11,528, strictly held-out)",
         "ensemble_seeds": ensemble_seeds,
         "train_seconds": round(time.time() - t0, 2),
         "ensemble_val_metrics": ens_val_metrics,
-        "ensemble_test_metrics": ens_test_metrics,
+        "ensemble_pred_judge_metrics": ens_judge_metrics,
+        "negative_control_ecoli_metrics": ecoli_neg_metrics,
         "members": member_reports,
         "ref_physchem_path": ref_phys_path,
-        "strength_meta": split_data["meta"],
+        "bin_target": cfg["evaluation"]["bin_target"],
+        "tol": cfg["evaluation"]["target_tolerance"],
     }
     with open(os.path.join(out_dir, "independent_meta.json"), "w", encoding="utf-8") as f:
         json.dump(report, f, indent=2, ensure_ascii=False)
 
-    print(f"\n[Independent Evaluator B] 3-Seed Ensemble Frozen! Test metrics: {ens_test_metrics}")
+    print(f"\n[Independent Final Judge B] 3-Seed Ensemble Frozen!")
+    print(f"Held-out pred_judge (n={ens_judge_metrics['n']}): PCC={ens_judge_metrics['pearson_r']:.4f} "
+          f"(95% CI [{ens_judge_metrics.get('pearson_ci95_low', 0):.4f}, {ens_judge_metrics.get('pearson_ci95_high', 0):.4f}]), "
+          f"Spearman={ens_judge_metrics['spearman_rho']:.4f}, RMSE={ens_judge_metrics['rmse']:.4f}")
     return report
 
 
 def main():
     cfg = load_config()
-    parser = argparse.ArgumentParser(description="Train and freeze Dual Strength Oracles (Proxy A + Independent B).")
+    parser = argparse.ArgumentParser(description="Train Dual Strength Oracles on Group 17 x Group 18 3-way yeast splits.")
     parser.add_argument("--config", type=str, default=None)
     parser.add_argument("--which", type=str, default="both", choices=["both", "proxy", "independent"])
-    parser.add_argument("--promoter_npy", type=str, default=cfg["data_paths"]["strength_promoter_npy"])
-    parser.add_argument("--expr_npy", type=str, default=cfg["data_paths"]["strength_expr_npy"])
-    parser.add_argument("--splits_dir", type=str, default=cfg["output_dirs"]["splits_dir"])
     parser.add_argument("--output_dir", type=str, default=cfg["output_dirs"]["checkpoints_dir"])
     parser.add_argument("--base_model", type=str, default=cfg["models"]["dnabert_model_name"])
     parser.add_argument("--tuning_mode", type=str, default="lora", choices=["lora", "linear_probe", "full"])
@@ -380,32 +449,28 @@ def main():
 
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     use_amp = bool(cfg["training"]["use_amp_fp16"] and device.type == "cuda")
-    print(f"[Strength Oracles] Device={device}, AMP={use_amp}, Which={args.which}")
+    print(f"[Strength Oracles] Device={device}, AMP={use_amp}, Which={args.which}, Output={args.output_dir}")
 
-    split_data = get_or_create_strength_split(
-        promoter_npy=args.promoter_npy,
-        expr_npy=args.expr_npy,
-        splits_dir=args.splits_dir,
-        seq_length=cfg["sequence"]["target_length"],
-        seed=args.seed,
-    )
-    print(
-        f"Frozen split loaded ({split_data['split_file']}): "
-        f"train={len(split_data['train_idx'])}, val={len(split_data['val_idx'])}, test={len(split_data['test_idx'])}"
-    )
-    print(f"Strength target quantiles (normalized [0,1]): p20={split_data['meta']['p20_norm']:.3f}, "
-          f"p50={split_data['meta']['p50_norm']:.3f}, p80={split_data['meta']['p80_norm']:.3f}")
+    three_way = load_yeast_strength_three_way(cfg, verify_disjoint=True)
+    for k in ("gen_train", "pred_design", "pred_judge"):
+        st = three_way[k]["stats"]
+        print(f"  {k:12s}: n={st['n']:6d}, mean={st['mean']:.4f}, std={st['std']:.4f}, range=[{st['min']:.2f}, {st['max']:.2f}]")
 
-    summary = {"split_file": split_data["split_file"], "strength_meta": split_data["meta"]}
+    summary = {
+        "aligned_benchmark": cfg["aligned_benchmark"],
+        "bin_target": cfg["evaluation"]["bin_target"],
+        "tol": cfg["evaluation"]["target_tolerance"],
+    }
     if args.which in ("both", "proxy"):
-        summary["proxy_oracle"] = train_proxy_glm(split_data, cfg, args, device, use_amp)
+        summary["proxy_oracle_pred_design"] = train_proxy_on_pred_design(three_way, cfg, args, device, use_amp)
     if args.which in ("both", "independent"):
-        summary["independent_evaluator"] = train_independent_ensemble(split_data, cfg, args, device)
+        summary["independent_judge_gen_train"] = train_independent_judge_on_gen_train(three_way, cfg, args, device)
 
+    os.makedirs(args.output_dir, exist_ok=True)
     report_path = os.path.join(args.output_dir, "strength_oracles_report.json")
     with open(report_path, "w", encoding="utf-8") as f:
         json.dump(summary, f, indent=2, ensure_ascii=False)
-    print(f"\nAll requested strength oracles saved. Report: {report_path}")
+    print(f"\nAll requested strength oracles saved to {args.output_dir}. Report: {report_path}")
 
 
 if __name__ == "__main__":

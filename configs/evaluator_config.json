@@ -1,16 +1,29 @@
 {
   "project": "PRD-02",
+  "aligned_benchmark": "G18-PRD-01_数据分类 (w2_judge_freeze)",
   "random_seeds": [42, 123, 2026, 7, 99],
   "core_seeds_min3": [42, 123, 2026],
   "split_seed": 42,
   "data_paths": {
-    "ecoli_reg_dir": "data/promoter/reg_and_gen/Datasets/Escherichia coli",
-    "strength_promoter_npy": "data/promoter/strenth/data/promoter.npy",
-    "strength_expr_npy": "data/promoter/strenth/data/gene_expression.npy",
-    "strength_physchem_csv": "data/promoter/strenth/data/promoter_physicochemical.csv"
+    "benchmark_root": "G18-PRD-01_数据分类",
+    "reg_5species_train_dev_dir": "G18-PRD-01_数据分类/01_训练用/识别数据_5物种_train_dev",
+    "reg_5species_test_dir": "G18-PRD-01_数据分类/02_仅评估用/识别数据_5物种_test",
+    "reg_baumanii_ood_dir": "G18-PRD-01_数据分类/02_仅评估用/跨物种留出_Baumanii",
+    "strength_gen_train_jsonl": "G18-PRD-01_数据分类/01_训练用/酵母强度_gen_train（S1微调+强度裁判训练）.jsonl",
+    "strength_pred_design_jsonl": "G18-PRD-01_数据分类/01_训练用/酵母强度_pred_design（仅S3_rerank）.jsonl",
+    "strength_pred_judge_jsonl": "G18-PRD-01_数据分类/02_仅评估用/酵母强度_pred_judge（仅最终强度评估）.jsonl",
+    "neg_ctrl_ecoli_promoter_npy": "G18-PRD-01_数据分类/03_负对照_Ecoli强度组/promoter.npy",
+    "neg_ctrl_ecoli_expr_npy": "G18-PRD-01_数据分类/03_负对照_Ecoli强度组/gene_expression.npy"
   },
+  "recognition_species_train": [
+    "Bacillus subtilis",
+    "Bradyrhizobium",
+    "Diphtheria",
+    "Escherichia coli",
+    "Staphylococcus"
+  ],
+  "recognition_species_ood": "Baumanii",
   "output_dirs": {
-    "splits_dir": "artifacts/splits",
     "checkpoints_dir": "artifacts/checkpoints",
     "eval_results_dir": "results/evaluation"
   },
@@ -22,9 +35,9 @@
     ]
   },
   "sequence": {
-    "target_length": 50,
+    "design_length": 81,
+    "strength_train_length": 50,
     "reg_core_window_start": 15,
-    "reg_core_window_end": 65,
     "homopolymer_threshold": 6
   },
   "models": {
@@ -43,27 +56,30 @@
   "training": {
     "batch_size_dnabert": 32,
     "grad_accum_steps": 2,
-    "batch_size_independent": 128,
+    "batch_size_independent": 256,
     "use_amp_fp16": true,
-    "validity_epochs": 12,
+    "validity_epochs": 10,
     "validity_lr": 3e-4,
-    "strength_dnabert_epochs": 25,
+    "strength_dnabert_epochs": 15,
     "strength_dnabert_lr": 2e-4,
-    "strength_independent_epochs": 50,
+    "strength_independent_epochs": 35,
     "strength_independent_lr": 1e-3,
     "corr_loss_weight": 0.3,
-    "early_stop_patience": 6
+    "early_stop_patience": 5
   },
   "evaluation": {
-    "validity_threshold": 0.5,
-    "target_tolerance": 0.05,
-    "high_strength_quantile": 0.8,
-    "default_strength_quantiles": {
-      "p20_norm": 0.1542,
-      "p50_norm": 0.2179,
-      "p80_norm": 0.3209,
-      "p90_norm": 0.4003
+    "legality_threshold": 0.5,
+    "bin_edges": {
+      "low_mid": -0.9,
+      "mid_high": -0.1
     },
+    "bin_target": {
+      "low": -0.9,
+      "mid": -0.1,
+      "high": 0.7
+    },
+    "target_tolerance": 0.3351210546801682,
+    "novelty_identity_threshold": 0.9,
     "reward_weights": {
       "validity": 1.0,
       "strength": 1.5,

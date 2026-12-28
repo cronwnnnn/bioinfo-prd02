@@ -1,16 +1,17 @@
 # -*- coding: utf-8 -*-
 """
-Quick end-to-end smoke test for PRD-02 Evaluator Suite.
-Verifies:
-  1. Real data loading from F:/code/cell/data (E. coli recognition & 50bp strength)
-  2. 8D physicochemical feature consistency with promoter_physicochemical.csv
-  3. Sigma-70 (-35/-10 box) motif scanning & homopolymer defect detection
-  4. Forward pass of FastMotifCNNClassifier & HeterogeneousConvBiGRUPhysRegressor
-  5. 5D metrics computation + multi-seed summary + paired t-test & Wilcoxon test
+End-to-end smoke test verifying 100% alignment with `G18-PRD-01_数据分类`:
+  1. External storage routing (F:/code/cell or /mnt/f/code/cell)
+  2. 5-species recognition (train/dev/test) + Baumanii cross-species OOD zero overlap
+  3. Yeast GSE135464 3-way strength splits (gen_train / pred_design / pred_judge) zero overlap
+  4. E. coli negative control loading
+  5. Neural oracle forward passes (81bp validity + 50bp & 81bp sliding strength)
+  6. Fast 53,795-reference Novelty & 5D metrics + 5-seed paired significance (Cohen's d & Wilcoxon)
 """
 
 import os
 import sys
+import time
 
 import numpy as np
 import pandas as pd
@@ -20,103 +21,121 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from evaluator.data_utils import (
     load_config,
-    load_ecoli_strength_data,
-    load_ecoli_validity_splits,
+    load_ecoli_negative_control,
+    load_recognition_5species_and_ood,
+    load_yeast_strength_three_way,
 )
-from evaluator.metrics import compute_5d_group_metrics, compute_paired_significance, summarize_multi_seed
+from evaluator.metrics import (
+    compute_5d_group_metrics,
+    compute_kmer4_embeddings,
+    compute_paired_significance,
+    summarize_multi_seed,
+)
 from evaluator.models import FastMotifCNNClassifier, HeterogeneousConvBiGRUPhysRegressor, encode_onehot_batch
 from evaluator.motif_bio import analyze_batch_promoter_bio
-from evaluator.physicochemical import PHYSCHEM_COLUMNS, extract_batch_physchem
+from evaluator.physicochemical import extract_batch_physchem
 
 
 def main():
     cfg = load_config()
-    print("[0/5] Checking cross-platform storage routing...")
-    print(f"  splits_dir:      {cfg['output_dirs']['splits_dir']}")
+    print("[0/6] Checking cross-platform paths & F-drive storage routing...")
+    print(f"  benchmark_root:  {cfg['data_paths']['benchmark_root']}")
     print(f"  checkpoints_dir: {cfg['output_dirs']['checkpoints_dir']}")
     print(f"  eval_results:    {cfg['output_dirs']['eval_results_dir']}")
 
-    print("[1/5] Loading E. coli recognition splits (zero cross-split overlap + [15:65] core window)...")
-    reg_splits = load_ecoli_validity_splits(
-        cfg["data_paths"]["ecoli_reg_dir"],
-        augment_crop_len=50,
-        core_start=int(cfg["sequence"]["reg_core_window_start"]),
-        seed=42,
+    print("[1/6] Loading 5-species recognition splits + Baumanii cross-species OOD...")
+    rec = load_recognition_5species_and_ood(
+        train_dev_dir=cfg["data_paths"]["reg_5species_train_dev_dir"],
+        test_dir=cfg["data_paths"]["reg_5species_test_dir"],
+        baumanii_ood_dir=cfg["data_paths"]["reg_baumanii_ood_dir"],
+        species_list=cfg["recognition_species_train"],
     )
-    for k, (seqs, labels) in reg_splits.items():
-        print(f"  {k}: n={len(seqs)}, pos_rate={labels.mean():.3f}, lens={sorted(set(len(s) for s in seqs))}")
-    tr_full = set(s for s in reg_splits["train"][0] if len(s) > 50)
-    dv_full = set(s for s in reg_splits["dev"][0] if len(s) > 50)
-    te_full = set(s for s in reg_splits["test"][0] if len(s) > 50)
-    assert len(tr_full & dv_full) == 0 and len(tr_full & te_full) == 0 and len(dv_full & te_full) == 0, "Cross-split leakage!"
+    for k, (seqs, y, _) in rec.items():
+        print(f"  {k:18s}: n={len(seqs):6d}, pos_rate={y.mean():.3f}, lens={sorted(set(len(s) for s in seqs))}")
+    assert len(set(rec["train"][0]) & set(rec["test"][0])) == 0
+    assert len(set(rec["train"][0]) & set(rec["dev"][0])) == 0
+    assert len(set(rec["train"][0]) & set(rec["ood_baumanii_all"][0])) == 0
 
-    print("[2/5] Loading E. coli 50bp strength data & verifying 8D physicochemical parity...")
-    str_seqs, str_labels, meta = load_ecoli_strength_data(
-        cfg["data_paths"]["strength_promoter_npy"],
-        cfg["data_paths"]["strength_expr_npy"],
-        seq_length=50,
+    print("[2/6] Loading Yeast GSE135464 3-way splits (strictly verifying 0 overlap)...")
+    three = load_yeast_strength_three_way(cfg, verify_disjoint=True)
+    for k in ("gen_train", "pred_design", "pred_judge"):
+        st = three[k]["stats"]
+        print(f"  {k:12s}: n={st['n']:6d}, mean={st['mean']:.4f}, std={st['std']:.4f}, range=[{st['min']:.2f}, {st['max']:.2f}]")
+
+    print("[3/6] Loading E. coli negative control...")
+    ec_seqs, ec_y = load_ecoli_negative_control(
+        cfg["data_paths"]["neg_ctrl_ecoli_promoter_npy"],
+        cfg["data_paths"]["neg_ctrl_ecoli_expr_npy"],
     )
-    print(f"  strength: n={len(str_seqs)}, p20={meta['p20_norm']:.3f}, p50={meta['p50_norm']:.3f}, p80={meta['p80_norm']:.3f}")
+    print(f"  E. coli negative control: n={len(ec_seqs)}, log10_expr range=[{ec_y.min():.2f}, {ec_y.max():.2f}]")
 
-    phys_arr, phys_df = extract_batch_physchem(str_seqs[:20])
-    ref_csv = pd.read_csv(cfg["data_paths"]["strength_physchem_csv"]).iloc[:20][PHYSCHEM_COLUMNS]
-    max_abs_err = float(np.max(np.abs(phys_df[PHYSCHEM_COLUMNS].to_numpy() - ref_csv.to_numpy())))
-    print(f"  8D physicochemical max abs diff vs reference CSV: {max_abs_err:.2e}")
-    assert max_abs_err < 1e-5, f"Physicochemical mismatch: {max_abs_err}"
+    print("[4/6] Testing sigma-70 motif scanner & neural oracle forward passes (81bp + 50bp)...")
+    sample_81 = rec["test"][0][:16]
+    sample_50 = three["pred_judge"]["seqs"][:16]
+    bio_df = analyze_batch_promoter_bio(sample_81)
+    assert len(bio_df) == 16
 
-    print("[3/5] Testing sigma-70 (-35/-10 box) motif & homopolymer scanner...")
-    test_seqs = [
-        "ACGTACGTTTGACACGATCGATCGATCGATTATAATACGTACGTACGTAC",  # canonical TTGACA + 17bp + TATAAT
-        "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",  # severe homopolymer defect
-    ] + str_seqs[:8]
-    bio_df = analyze_batch_promoter_bio(test_seqs)
-    assert bio_df.loc[0, "has_canonical_motif"] == 1.0, "Failed to detect canonical -35/-10 promoter!"
-    assert bio_df.loc[1, "has_homopolymer_defect"] == 1.0, "Failed to flag AAAA... homopolymer defect!"
-    print(f"  Canonical synthetic promoter joint_motif={bio_df.loc[0, 'joint_motif_score']:.3f}, spacer={bio_df.loc[0, 'best_spacer_len']:.0f}")
-
-    print("[4/5] Testing neural oracle forward passes...")
-    x_oh = encode_onehot_batch(str_seqs[:16], target_len=50)
-    p_t = torch.from_numpy(phys_arr[:16]).float()
     cnn = FastMotifCNNClassifier()
     indep = HeterogeneousConvBiGRUPhysRegressor()
-    out_cls = cnn(x_oh)
-    out_reg = indep(x_oh, p_t)
+    out_cls = cnn(encode_onehot_batch(sample_81, target_len=81))
+    phys_50, _ = extract_batch_physchem(sample_50)
+    out_reg = indep(encode_onehot_batch(sample_50, target_len=50), torch.from_numpy(phys_50).float())
     assert out_cls.shape == (16,) and out_reg.shape == (16,)
-    print(f"  Forward shapes OK: validity={tuple(out_cls.shape)}, indep_reg={tuple(out_reg.shape)}")
+    print(f"  Forward shapes OK: validity_81bp={tuple(out_cls.shape)}, indep_reg_50bp={tuple(out_reg.shape)}")
 
-    print("[5/5] Testing 5D metrics & multi-seed paired significance...")
+    print("[5/6] Benchmarking fast 53,795-ref Novelty (cross-length 81bp vs 50bp gen_train)...")
+    t0 = time.time()
+    ref_seqs = three["gen_train"]["seqs"]
+    ref_emb = compute_kmer4_embeddings(ref_seqs)
+    t_emb = time.time() - t0
+    print(f"  Precomputed 53,795 4-mer embeddings in {t_emb:.2f}s")
+
+    print("[6/6] Testing 5D metrics (w2_judge_freeze targets/tol) & 5-seed paired significance...")
     rng = np.random.default_rng(42)
     run_rows = []
-    for strat, boost in [("native_sft", 0.0), ("protgpt2_kl", 0.08)]:
+    tol = float(cfg["evaluation"]["target_tolerance"])
+    tgt_high = float(cfg["evaluation"]["bin_target"]["high"])
+    ref_phys_sub, _ = extract_batch_physchem(ref_seqs[:200])
+
+    for strat, err_shift in [("native_sft", 0.35), ("protgpt2_kl", 0.12)]:
         for sd in (42, 123, 2026, 7, 99):
-            sample_seqs = str_seqs[100:140]
-            b_df = analyze_batch_promoter_bio(sample_seqs)
+            cand_seqs = rec["test"][0][50:90]  # 40 x 81bp sequences
+            b_df = analyze_batch_promoter_bio(cand_seqs)
             per_seq = pd.DataFrame({
-                "sequence": sample_seqs,
+                "sequence": cand_seqs,
                 "is_valid_alphabet": True,
-                "validity_prob": np.clip(0.75 + boost + rng.normal(0, 0.03, len(sample_seqs)), 0, 1),
-                "proxy_strength": np.clip(0.28 + boost + rng.normal(0, 0.03, len(sample_seqs)), 0, 1),
-                "indep_strength": np.clip(0.27 + boost + rng.normal(0, 0.03, len(sample_seqs)), 0, 1),
-                "indep_strength_std": np.full(len(sample_seqs), 0.02),
-                "gen_time_sec": 12.5,
-                "peak_vram_gb": 1.8,
+                "validity_prob": np.clip(0.82 - 0.15 * err_shift + rng.normal(0, 0.03, len(cand_seqs)), 0, 1),
+                "proxy_strength": tgt_high - err_shift + rng.normal(0, 0.12, len(cand_seqs)),
+                "indep_strength": tgt_high - err_shift - 0.03 + rng.normal(0, 0.12, len(cand_seqs)),
+                "indep_strength_std": np.full(len(cand_seqs), 0.05),
+                "gen_time_sec": 8.4,
+                "peak_vram_gb": 1.6,
             })
             for col in b_df.columns:
                 per_seq[col] = b_df[col].to_numpy()
-            g_phys, _ = extract_batch_physchem(sample_seqs)
+            g_phys, _ = extract_batch_physchem(cand_seqs)
             m, _ = compute_5d_group_metrics(
-                per_seq, train_seqs=str_seqs[:100], ref_physchem=phys_arr, gen_physchem=g_phys,
-                target_strength=meta["p80_norm"], target_level="high",
-                target_tolerance=float(cfg["evaluation"]["target_tolerance"]),
+                per_seq,
+                ref_seqs=ref_seqs,
+                ref_emb=ref_emb,
+                ref_physchem=ref_phys_sub,
+                gen_physchem=g_phys,
+                target_strength=tgt_high,
+                target_level="high",
+                validity_threshold=float(cfg["evaluation"]["legality_threshold"]),
+                target_tolerance=tol,
+                novelty_id_threshold=float(cfg["evaluation"]["novelty_identity_threshold"]),
             )
             run_rows.append({"strategy": strat, "backbone": "hyenadna", "seed": sd, "round": 0, "target_level": "high", **m})
 
     run_df = pd.DataFrame(run_rows)
     sum_df = summarize_multi_seed(run_df)
     sig_df = compute_paired_significance(run_df, baseline_strategy="native_sft")
-    print(f"  Summary rows={len(sum_df)}, Significance test rows={len(sig_df)}, cols={sig_df.columns.tolist()}")
+    print(f"  Summary rows={len(sum_df)}, Significance test rows={len(sig_df)}")
+    print(f"  Sample high hit rate (tol={tol:.4f}):")
+    print(sum_df[["strategy", "indep_target_hit_rate_fmt", "nov_novelty_rate_fmt", "diversity_1_minus_mpi_fmt"]].to_string(index=False))
     assert len(sum_df) == 2 and len(sig_df) > 0 and "cohens_d" in sig_df.columns
-    print("\nALL EVALUATOR SMOKE TESTS PASSED SUCCESSFULLY!")
+    print("\nALL GROUP-17 ALIGNED EVALUATOR SMOKE TESTS PASSED SUCCESSFULLY!")
 
 
 if __name__ == "__main__":

@@ -1,11 +1,16 @@
 # -*- coding: utf-8 -*-
 """
-Clean inference APIs separating Proxy Oracle (for generation/DPO) from Independent Evaluator (for final audit).
+Clean inference APIs strictly aligned with `G18-PRD-01_数据分类` anti-leakage boundaries:
 
-Usage for Members B / C / D (Guided Diffusion, ProtGPT2 filtering, DPO preference construction):
-    from evaluator.oracle_api import ProxyOracle
-    oracle = ProxyOracle()
-    rewards = oracle.compute_reward(seqs, target_level="high")
+1. `ProxyOracle` (for Members B / C / D during generation, guidance, rerank, and DPO):
+   - Validity: `s2_guidance_validity` (trained strictly on 5-species dev n=1,529, isolated from final judge!)
+               OR `validity_oracle` (when auditing legality in evaluate.py)
+   - Strength: `proxy_strength_glm` (trained strictly on `pred_design` n=11,528, ZERO overlap with gen_train & pred_judge!)
+   - Target bins (yeast raw scale [-0.9, 2.0]): low=-0.9, mid=-0.1, high=0.7, tol=0.3351210546801682
+
+2. `IndependentStrengthEvaluator` (strictly for final audit in evaluate.py):
+   - 3-seed Heterogeneous Conv-BiGRU-PhysChem Ensemble trained on `gen_train` (53,795)
+   - Supports BOTH 50bp native inference and sliding-50bp aggregation for 81bp designed promoters!
 """
 
 import json
@@ -30,8 +35,8 @@ from evaluator.physicochemical import extract_batch_physchem
 
 class ProxyOracle:
     """
-    Training-time Proxy Oracle ONLY (Validity Classifier + Proxy Strength gLM Regressor).
-    Intentionally does NOT expose Independent Evaluator B to prevent accidental data/reward leakage.
+    Training/Design-time Proxy Oracle ONLY.
+    Never loads IndependentStrengthEvaluator to guarantee zero reward leakage.
     """
 
     def __init__(
@@ -41,36 +46,24 @@ class ProxyOracle:
         batch_size: int = 64,
         load_validity: bool = True,
         load_strength: bool = True,
+        use_s2_guidance_validity: bool = False,
     ):
         self.cfg = load_config()
         self.checkpoints_dir = checkpoints_dir or self.cfg["output_dirs"]["checkpoints_dir"]
         self.device = torch.device(device if device else ("cuda" if torch.cuda.is_available() else "cpu"))
         self.batch_size = batch_size
         self.use_amp = bool(self.cfg["training"]["use_amp_fp16"] and self.device.type == "cuda")
+        self.use_s2_guidance_validity = use_s2_guidance_validity
 
         self.validity_model = None
         self.validity_arch = None
         self.validity_tokenizer = None
-        self.validity_target_len = 81
+        self.validity_target_len = int(self.cfg["sequence"]["design_length"])
 
         self.strength_model = None
         self.strength_tokenizer = None
-        self.strength_meta: Dict[str, float] = dict(
-            self.cfg.get("evaluation", {}).get("default_strength_quantiles", {
-                "p20_norm": 0.1542,
-                "p50_norm": 0.2179,
-                "p80_norm": 0.3209,
-                "p90_norm": 0.4003,
-            })
-        )
-        # Load exact frozen split metadata if available
-        split_file = os.path.join(
-            self.cfg["output_dirs"]["splits_dir"],
-            f"ecoli_strength_len{self.cfg['sequence']['target_length']}_seed{self.cfg['split_seed']}.json",
-        )
-        if os.path.exists(split_file):
-            with open(split_file, "r", encoding="utf-8") as f:
-                self.strength_meta.update(json.load(f).get("meta", {}))
+        self.bin_target: Dict[str, float] = dict(self.cfg["evaluation"]["bin_target"])
+        self.tol: float = float(self.cfg["evaluation"]["target_tolerance"])
 
         if load_validity:
             self._load_validity()
@@ -78,7 +71,8 @@ class ProxyOracle:
             self._load_proxy_strength()
 
     def _load_validity(self) -> None:
-        ckpt_path = os.path.join(self.checkpoints_dir, "validity_oracle", "validity_model.pt")
+        sub_dir = "s2_guidance_validity" if self.use_s2_guidance_validity else "validity_oracle"
+        ckpt_path = os.path.join(self.checkpoints_dir, sub_dir, "validity_model.pt")
         if not os.path.exists(ckpt_path):
             print(f"[ProxyOracle] Warning: validity checkpoint not found at {ckpt_path}")
             return
@@ -120,7 +114,10 @@ class ProxyOracle:
         model.eval()
         self.strength_model = model
         self.strength_tokenizer = tokenizer
-        self.strength_meta = ckpt.get("strength_meta", {})
+        if "bin_target" in ckpt:
+            self.bin_target = ckpt["bin_target"]
+        if "tol" in ckpt:
+            self.tol = float(ckpt["tol"])
 
     @torch.no_grad()
     def predict_validity(self, seqs: List[str]) -> np.ndarray:
@@ -150,7 +147,7 @@ class ProxyOracle:
 
     @torch.no_grad()
     def predict_strength(self, seqs: List[str]) -> np.ndarray:
-        """Return predicted normalized expression strength (approx [0, 1]) from Proxy Oracle A."""
+        """Return predicted strength (yeast proxy scale [-0.9, 2.0]) from pred_design Proxy Oracle A."""
         if self.strength_model is None or len(seqs) == 0:
             return np.full(len(seqs), np.nan, dtype=np.float32)
 
@@ -169,7 +166,7 @@ class ProxyOracle:
         return np.concatenate(outputs).astype(np.float32)
 
     def resolve_target_strength(self, target_level: Union[str, float]) -> float:
-        """Map target_level ('low'/'medium'/'high' or float) to normalized [0, 1] strength target."""
+        """Map target_level ('low'/'mid'/'high' or float) to w2_judge_freeze target value."""
         if isinstance(target_level, (int, float)):
             return float(target_level)
         lvl = str(target_level).strip().lower()
@@ -178,23 +175,24 @@ class ProxyOracle:
         except ValueError:
             pass
         if lvl in ("high", "strong"):
-            return float(self.strength_meta.get("p80_norm", 0.3209))
-        if lvl in ("medium", "mid", "moderate"):
-            return float(self.strength_meta.get("p50_norm", 0.2179))
+            return float(self.bin_target.get("high", 0.7))
+        if lvl in ("mid", "medium", "moderate"):
+            return float(self.bin_target.get("mid", -0.1))
         if lvl in ("low", "weak"):
-            return float(self.strength_meta.get("p20_norm", 0.1542))
-        return float(self.strength_meta.get("p80_norm", 0.3209))
+            return float(self.bin_target.get("low", -0.9))
+        return float(self.bin_target.get("high", 0.7))
 
     def compute_reward(
         self,
         seqs: List[str],
         target_level: Union[str, float] = "high",
-        maximize_if_high: bool = True,
         weights: Optional[Dict[str, float]] = None,
     ) -> Dict[str, np.ndarray]:
         """
         Compute composite scalar reward for Guided Diffusion / DPO preference ranking:
-          R(y) = w_val * P_valid(y) + w_str * strength_term(y) + w_motif * joint_motif(y) - w_homo * homo_defect(y)
+          R(y) = w_val * P_valid(y) - w_str * |pred(y) - target| / tol + w_motif * joint_motif(y) - w_homo * homo_defect(y)
+        Note: Uses distance to w2_judge_freeze target (-0.9 / -0.1 / 0.7) normalized by tol (0.3351)
+        so all three bins (low/mid/high) share a unified, well-scaled reward objective!
         """
         w = weights or self.cfg["evaluation"]["reward_weights"]
         val_probs = self.predict_validity(seqs)
@@ -206,10 +204,8 @@ class ProxyOracle:
         homo_defects = bio_df["has_homopolymer_defect"].to_numpy(dtype=np.float32)
 
         target_val = self.resolve_target_strength(target_level)
-        if maximize_if_high and str(target_level).strip().lower() in ("high", "strong"):
-            strength_term = np.nan_to_num(str_preds, nan=0.0)
-        else:
-            strength_term = -np.abs(np.nan_to_num(str_preds, nan=target_val) - target_val)
+        norm_err = np.abs(np.nan_to_num(str_preds, nan=target_val) - target_val) / max(self.tol, 1e-6)
+        strength_term = -norm_err
 
         reward = (
             float(w.get("validity", 1.0)) * np.nan_to_num(val_probs, nan=0.0)
@@ -228,27 +224,32 @@ class ProxyOracle:
 
 class IndependentStrengthEvaluator:
     """
-    Independent Evaluator B: 3-seed Heterogeneous Conv-BiGRU-PhysChem Ensemble.
-    Strictly reserved for final audit in evaluate.py to detect Reward Hacking.
+    Independent Final Strength Judge B: 3-seed Heterogeneous Conv-BiGRU-PhysChem Ensemble
+    trained on `gen_train` (53,795 x 50bp), strictly reserved for final audit in `evaluate.py`.
+
+    Cross-length handling (81bp designed sequences on 50bp-trained judge):
+      When input seq length > 50bp, evaluates sliding 50bp windows (stride=10bp + trailing 50bp)
+      and averages predictions across windows so every forward pass stays strictly in-distribution (50bp).
     """
 
     def __init__(
         self,
         checkpoints_dir: Optional[str] = None,
         device: Optional[str] = None,
-        batch_size: int = 128,
+        batch_size: int = 256,
+        sliding_stride: int = 10,
     ):
         self.cfg = load_config()
         self.checkpoints_dir = checkpoints_dir or self.cfg["output_dirs"]["checkpoints_dir"]
         self.device = torch.device(device if device else ("cuda" if torch.cuda.is_available() else "cpu"))
         self.batch_size = batch_size
+        self.sliding_stride = sliding_stride
 
         self.models: List[HeterogeneousConvBiGRUPhysRegressor] = []
         self.seq_len: int = 50
         self.phys_mean: Optional[np.ndarray] = None
         self.phys_scale: Optional[np.ndarray] = None
         self.ref_physchem: Optional[np.ndarray] = None
-        self.strength_meta: Dict[str, float] = {}
 
         self._load_ensemble()
 
@@ -261,7 +262,6 @@ class IndependentStrengthEvaluator:
 
         with open(meta_path, "r", encoding="utf-8") as f:
             meta = json.load(f)
-        self.strength_meta = meta.get("strength_meta", {})
 
         ref_path = meta.get("ref_physchem_path")
         if ref_path and os.path.exists(ref_path):
@@ -286,31 +286,59 @@ class IndependentStrengthEvaluator:
     def is_ready(self) -> bool:
         return len(self.models) > 0
 
+    def _expand_windows(self, seqs: List[str]) -> Tuple[List[str], List[int]]:
+        """Expand sequences > seq_len into 50bp sliding windows; return (window_seqs, parent_indices)."""
+        win_seqs: List[str] = []
+        parents: List[int] = []
+        L = self.seq_len
+        for idx, s in enumerate(seqs):
+            s = s.strip().upper()
+            if len(s) <= L:
+                win_seqs.append(s)
+                parents.append(idx)
+            else:
+                starts = list(range(0, len(s) - L + 1, self.sliding_stride))
+                if starts[-1] != len(s) - L:
+                    starts.append(len(s) - L)
+                for st in starts:
+                    win_seqs.append(s[st : st + L])
+                    parents.append(idx)
+        return win_seqs, parents
+
     @torch.no_grad()
     def predict_strength(self, seqs: List[str]) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
         """
         Returns:
           - mean_pred: ensemble mean predicted strength (N,)
           - std_pred: ensemble epistemic uncertainty std (N,)
-          - raw_physchem: 8D raw physicochemical features (N, 8)
+          - raw_physchem: 8D raw physicochemical features of full sequences (N, 8)
         """
         raw_phys, _ = extract_batch_physchem(seqs)
         if not self.is_ready or len(seqs) == 0:
             nans = np.full(len(seqs), np.nan, dtype=np.float32)
             return nans, nans, raw_phys
 
-        norm_phys = (raw_phys - self.phys_mean) / (self.phys_scale + 1e-8)
-        all_member_preds = []
+        win_seqs, parents = self._expand_windows(seqs)
+        win_phys, _ = extract_batch_physchem(win_seqs)
+        norm_win_phys = (win_phys - self.phys_mean) / (self.phys_scale + 1e-8)
 
+        n_seqs = len(seqs)
+        parents_arr = np.asarray(parents, dtype=np.int64)
+        counts = np.bincount(parents_arr, minlength=n_seqs).astype(np.float64)
+
+        all_member_preds = []
         for model in self.models:
-            preds = []
-            for i in range(0, len(seqs), self.batch_size):
-                b_seqs = seqs[i : i + self.batch_size]
+            win_preds = []
+            for i in range(0, len(win_seqs), self.batch_size):
+                b_seqs = win_seqs[i : i + self.batch_size]
                 x = encode_onehot_batch(b_seqs, target_len=self.seq_len).to(self.device)
-                p = torch.from_numpy(norm_phys[i : i + self.batch_size]).float().to(self.device)
+                p = torch.from_numpy(norm_win_phys[i : i + self.batch_size]).float().to(self.device)
                 out = model(x, p)
-                preds.append(out.cpu().numpy())
-            all_member_preds.append(np.concatenate(preds))
+                win_preds.append(out.cpu().numpy())
+            wp = np.concatenate(win_preds)
+            # Average across windows belonging to the same parent sequence
+            seq_sums = np.bincount(parents_arr, weights=wp, minlength=n_seqs)
+            all_member_preds.append(seq_sums / np.maximum(counts, 1.0))
 
         stacked = np.stack(all_member_preds, axis=0)  # (M, N)
         return (
