@@ -65,18 +65,24 @@ def load_glm_encoder_and_tokenizer(
     lora_dropout: float = 0.1,
 ):
     """
-    Load a HuggingFace genomic language model (DNABERT-2 / Nucleotide Transformer / etc.)
+    Load a HuggingFace genomic language model (DNABERT-2 / Nucleotide Transformer v2 / etc.)
     with safe Windows compatibility and optional PEFT LoRA adaptation (4GB VRAM friendly).
     """
-    from transformers import AutoConfig, AutoModel, AutoTokenizer
+    from transformers import AutoConfig, AutoModel, AutoModelForMaskedLM, AutoTokenizer
 
     tokenizer = AutoTokenizer.from_pretrained(model_name, trust_remote_code=True)
     config = AutoConfig.from_pretrained(model_name, trust_remote_code=True)
 
-    # On Windows without Triton, DNABERT-2's flash_attn_triton raises an ImportError unless
-    # flash attention is disabled or triton is absent. Setting standard attention safely avoids crashes.
+    # Some gLMs (e.g., Nucleotide Transformer v2) register AutoModelForMaskedLM in auto_map
+    # rather than AutoModel; fall back cleanly and unwrap `.base_model` (`.esm` / `.bert`).
     try:
         encoder = AutoModel.from_pretrained(model_name, config=config, trust_remote_code=True)
+    except ValueError as val_exc:
+        if "Unrecognized configuration class" in str(val_exc):
+            mlm_model = AutoModelForMaskedLM.from_pretrained(model_name, config=config, trust_remote_code=True)
+            encoder = getattr(mlm_model, "base_model", getattr(mlm_model, "esm", mlm_model))
+        else:
+            raise
     except Exception as exc:
         err_msg = str(exc).lower()
         if "triton" in err_msg:
