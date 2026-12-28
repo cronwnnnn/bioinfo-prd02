@@ -18,10 +18,11 @@
   - 独立最终强度裁判 B（3 种子异构 Motif-CNN + BiGRU + 8 维理化融合，仅 `gen_train` 53,795 训练，在 `pred_judge` 11,528 上 Bootstrap 验收，支持 81bp 滑窗 50bp 推理）
 - [x] **下游代理打分 API**（`evaluator/oracle_api.py`）：供引导扩散、重排、DPO 偏好构造直接 `import` 调用（代码层隔离独立裁判 B）。
 - [x] **统一 5 维评测与统计显著性 CLI**（`evaluator/evaluate.py`、`evaluator/metrics.py`、`evaluator/perplexity.py`）：一键计算 5 维指标、53,795 条 `gen_train` 极速新颖性（<3 秒）、Reward Hacking 差值、多种子 `mean ± std`、配对 t 检验 / Wilcoxon / Cohen's d。
-- [x] **冒烟测试与团队基准规范**（`tests/smoke_test_evaluator.py`、`docs/PRD02_实验基准规范.md`）：全套 6 项端到端验证已在 GPU 环境通过。
+- [x] **冒烟测试与团队基准规范**（`tests/smoke_test_evaluator.py`、`tests/verify_frozen_oracles.py`、`docs/PRD02_实验基准规范.md`）：全套 6 项端到端验证已在 GPU 环境通过。
+- [x] **成员 A 里程碑 M1（4 个隔离评估裁判已全部训练并冻结）**：全部权重已通过 81bp 实测加载打分验收（共 `624 MB`，存放于组内共享权重包，不入 Git；详见下方第 2 节成绩单）。
 
-### 🚧 待完成（5 人并行开发任务清单）
-- [ ] **成员 A（裁判训练与总评测）**：在 GPU 上跑完 `train_validity_oracle.py` 和 `train_strength_oracles.py`，冻结权重并打包发给全组共享（不传 Git）；后续统一用 `evaluate.py` 汇总全组与 17 组对比表。
+### 🚧 待完成（接下来 4 条并行开发线 + 汇总验收）
+- [ ] **成员 A（后续统筹）**：将冻结权重包分发给全组；待 B/C/D 产出生成序列 CSV 后，用 `evaluate.py` 统一跑分并汇总与 17 组的对比总表。
 - [ ] **成员 B（自回归原生基线 + ProtGPT2 迁移）**：在 `generators/ar_hyenadna/` 下基于 **`HyenaDNA`** 实现：① 原生基线（似然引导采样 / 条件 LoRA 微调）；② **ProtGPT2 少样本适配迁移**（LoRA + KL 正则 + DNA 均聚物/3-mer 重复惩罚）；③ 少样本退化边界实验；并向成员 D 交接 **Round 0 初始权重**。
 - [ ] **成员 C（双向 MLM 基线 + DPLM-2 引导扩散 / ESM-2 突变）**：在 `generators/mlm_ntv2/` 下基于 **`Nucleotide Transformer v2`** 实现：① 原生 MLM 基线；② **DPLM-2 离散引导扩散**（变比例掩码 + Best-of-K 强度/motif 引导 + `-35/-10` 锚点实验）；③ *(可选/保底)* **ESM-2 零样本突变进化**。
 - [ ] **成员 D（DPO 多轮迭代闭环）**：在 `dpo/` 下搭建“生成 $\rightarrow$ `ProxyOracle` 打分 $\rightarrow$ 构造偏好对 $\rightarrow$ DPO LoRA 微调”自动化循环，接手成员 B 的 Round 0 权重跑完 **Round 0–4 迭代**（$\ge 3$ 种子，推荐 5 种子），完成 $\beta$ 消融与 Reward Hacking 拐点诊断。
@@ -29,7 +30,22 @@
 
 ---
 
-## 2. 项目目录结构（当前已有 + 约定扩展区）
+## 2. 已冻结 4 大评估裁判验收成绩单（里程碑 M1 ✅）
+
+为了彻底杜绝“运动员兼裁判”（Reward Hacking），我们将评估体系严格拆分为 **2 位训练期教练（`ProxyOracle`，指导引导扩散与 DPO 优化）** + **2 位最终独立考官（`evaluate.py`，平时绝不参与训练，仅用于期末统一打分）**：
+
+| 裁判模块 | 角色定位 | 底座与训练数据（严格零泄漏） | 核心留出测试成绩 | 跨域 / 负对照成绩 |
+| :--- | :--- | :--- | :--- | :--- |
+| **`s2_guidance_validity`** | **合法性教练**<br>*(训练/引导期)* | `NT-v2-50M + LoRA`<br>仅 5 物种 `dev` (1,529, 81bp) | 5 物种 `test` (3,094)：<br>**AUC = `0.8293`**，F1 = `0.7570` | Baumanii OOD (580)：<br>**AUC = `0.8660`**，F1 = `0.8012` |
+| **`validity_oracle`** | **最终合法性考官**<br>*(仅期末验收)* | `NT-v2-50M + LoRA`<br>5 物种 `train` (10,684, 81bp) | 5 物种 `test` (3,094)：<br>**AUC = `0.8794`**，F1 = `0.8155`，Acc = `0.8064` | Baumanii OOD (580)：<br>**AUC = `0.9152`**，F1 = `0.8447`，Acc = `0.8276` |
+| **`proxy_strength_glm`** | **强度教练 (代理 A)**<br>*(重排/引导/DPO)* | `NT-v2-50M + LoRA`<br>仅酵母 **`pred_design`** (11,528, 50bp) | `pred_judge` 审计 (11,528)：<br>**PCC = `0.4339`** [CI `0.4164, 0.4513`]，Spearman = `0.4037` | 与 `gen_train` / `pred_judge` 序列交集 = **0** |
+| **`independent_strength_ensemble`** | **最终强度考官 (独立 B)**<br>*(仅期末验收)* | 3 种子异构 Conv-BiGRU-PhysChem<br>仅酵母 **`gen_train`** (53,795, 50bp) | 留出 **`pred_judge`** (11,528)：<br>**PCC = `0.5368`** [95% CI **`0.5214, 0.5522`**]，Spearman = `0.5075`，RMSE = `0.5630` | **E. coli 负对照** (11,884)：<br>PCC = `0.0418`，Spearman = `0.0534` |
+
+> **组员拿到冻结权重包后的 10 秒验收方法**：将群共享的 `checkpoints/` 解压至 `$PRD02_OUTPUT_DIR/artifacts/checkpoints/`，执行 `python tests/verify_frozen_oracles.py`，打印 `ALL 4 FROZEN ORACLES LOADED AND SCORED 81bp SEQUENCES SUCCESSFULLY!` 即表示就绪。
+
+---
+
+## 3. 项目目录结构（当前已有 + 约定扩展区）
 
 ```text
 bioinfo-prd02/
@@ -53,7 +69,8 @@ bioinfo-prd02/
 │   ├── metrics.py                     # 5 维指标、53K 极速新颖性、多种子汇总与配对显著性检验
 │   └── evaluate.py                    # 统一 5 维评测 CLI 总入口
 ├── tests/
-│   └── smoke_test_evaluator.py        # 端到端冒烟测试（数据0泄漏 + 前向 + 53K新颖性 + 显著性）
+│   ├── smoke_test_evaluator.py        # 端到端冒烟测试（数据0泄漏 + 前向 + 53K新颖性 + 显著性）
+│   └── verify_frozen_oracles.py       # 一键实测加载全部 4 个冻结裁判权重并给 81bp 序列打分
 │
 ├── generators/                        # 【待新建】成员 B/C 的生成与迁移策略代码放这里
 │   ├── ar_hyenadna/                   #   成员 B：HyenaDNA 原生基线 + ProtGPT2 KL 正则迁移
@@ -64,7 +81,7 @@ bioinfo-prd02/
 
 ---
 
-## 3. 新成员 5 分钟环境配置与自检
+## 4. 新成员 5 分钟环境配置与自检
 
 ### 第一步：拉取仓库与安装依赖
 ```bash
@@ -88,15 +105,16 @@ export PRD02_OUTPUT_DIR=/你的大文件输出目录/prd02_outputs
 ```
 > 注：若使用本机默认路径（Windows `F:\code\cell` 或 WSL `/mnt/f/code/cell`），代码会自动识别，无需手动配置环境变量。
 
-### 第三步：运行 2 行自检命令（全绿即可开工）
+### 第三步：运行 3 行自检命令（全绿即可开工）
 ```bash
 python evaluator/freeze_split.py          # 校验全部数据路径与 0 泄漏断言
 python tests/smoke_test_evaluator.py      # 跑通 6 项端到端冒烟测试
+python tests/verify_frozen_oracles.py     # 解压共享权重包后，校验 4 个冻结裁判正常加载
 ```
 
 ---
 
-## 4. 已完成部分使用手册（按角色速查）
+## 5. 已完成部分使用手册（按角色速查）
 
 ### 👩‍💻 成员 A：训练并冻结裁判 + 统一跑分
 
@@ -184,7 +202,7 @@ str_preds = res["proxy_strength"]
 
 ---
 
-## 5. 全组协作 5 条铁律
+## 6. 全组协作 5 条铁律
 
 1. **严守数据隔离**：绝不用 `02_仅评估用/`（5 物种 `test`、Baumanii、酵母 `pred_judge`）做任何训练或调参；生成与 DPO 绝不偷看独立裁判 B。
 2. **严守变量隔离**：自回归阵营统一固定同规格 `HyenaDNA` 做策略对比，双向阵营统一固定同规格 `Nucleotide Transformer v2` 做策略对比；禁止私自修改 `bin_target (-0.9 / -0.1 / 0.7)` 和 `tol (0.335121)`。
