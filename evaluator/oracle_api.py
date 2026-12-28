@@ -264,6 +264,8 @@ class IndependentStrengthEvaluator:
             meta = json.load(f)
 
         ref_path = meta.get("ref_physchem_path")
+        if ref_path and not os.path.exists(ref_path):
+            ref_path = os.path.join(ens_dir, os.path.basename(ref_path))
         if ref_path and os.path.exists(ref_path):
             self.ref_physchem = np.load(ref_path)
 
