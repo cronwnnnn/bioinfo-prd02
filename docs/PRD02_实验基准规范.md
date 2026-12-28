@@ -1,73 +1,74 @@
-# PRD-02 项目实验基准规范：数据集、评估体系与生物基础模型约定（与 17 组 PRD-01 冻结对齐版）
+# PRD-02 实验基准规范（已冻结执行版）
 
-> **适用范围**：生物信息学课程设计 · 项目 18（`PRD-02`：跨域设计策略迁移与多模型迭代设计评价）全体组员（成员 A–E），并与 **17 组（`PRD-01`）冻结数据包 `G18-PRD-01_数据分类`（`w2_judge_freeze` 口径）100% 严格对齐**。  
-> **核心原则**：遵循课程 **受控基准优先、变量隔离、统计严谨、独立验证、可复现** 五大原则。所有路径、标签口径、切分与阈值均已写入 [evaluator_config.json](../configs/evaluator_config.json) 冻结执行。
+> **适用范围**：项目 18（`PRD-02`）全体成员及与 17 组（`PRD-01`）的基准对比。  
+> **当前状态**：数据集与 4 个评估裁判均已冻结验收完毕（见 `configs/evaluator_config.json`），全组直接按本规范并行开展生成、迁移与 DPO 迭代实验。
 
 ---
 
-## 一、与 17 组对齐的统一数据集与零泄漏划分规范
+## 一、统一数据集与使用权限（对齐 `G18-PRD-01_数据分类`）
 
-所有数据均唯一来源于课程网盘 `promoter` 文件夹，已由 17 组与本组共同整理并冻结于 `F:\code\cell\G18-PRD-01_数据分类`（WSL 路径 `/mnt/f/code/cell/G18-PRD-01_数据分类`）。**原始大数据集与模型权重一律保留在 `F:\code\cell\`，不复制进 WSL、不上传 Git。**
+所有数据唯一来源为课程网盘 `promoter` 文件夹，已整理冻结于 `G18-PRD-01_数据分类`（`w2_judge_freeze` 口径）。
 
-### 1. 合法性识别数据（5 物种训练 + Baumanii 跨物种全留出检验）
-* **预处理与防泄漏**：保留官方 `train / dev / test`，已完成三向精确+近似去泄漏（6-mer 粗筛 + NW identity $\ge 0.9$，18,362 $\rightarrow$ 18,053，剔除 309 条，`test` 不动）；原样保留 **80/81bp**（`design_length = 81`）。
-* **数据角色严格隔离**：
-  * **训练 5 物种**（`Bacillus subtilis` / `Bradyrhizobium` / `Diphtheria` / `Escherichia coli` / `Staphylococcus`）：
-    * `01_训练用/识别数据_5物种_train_dev/<物种>/train.jsonl`（**10,684 条**）$\rightarrow$ 训练 **最终合法性评估裁判（Final Validity Judge）**；
-    * `01_训练用/识别数据_5物种_train_dev/<物种>/dev.jsonl`（**1,529 条**）$\rightarrow$ 验证集早停，同时单独用于训练 **S2 引导分类器（与最终裁判独立！）**；
-    * `02_仅评估用/识别数据_5物种_test/<物种>/test.jsonl`（**3,094 条**）$\rightarrow$ **仅评估，绝不训练**！
-  * **跨物种全留出（OOD）**：
-    * `02_仅评估用/跨物种留出_Baumanii/{train,dev,test}.jsonl`（**2,746 条**，其中 `test = 580`）$\rightarrow$ **整物种不参与任何训练**，专用于跨物种泛化检验。
-* **冻结合法性阈值**：`legality_threshold = 0.5`。
+### 1. 合法性识别数据（80/81bp，已三向去泄漏）
+* **5 物种训练/验证**（`Bacillus subtilis / Bradyrhizobium / Diphtheria / Escherichia coli / Staphylococcus`）：
+  * `train`（10,684 条）$\rightarrow$ 已用于训练**最终合法性考官**；
+  * `dev`（1,529 条）$\rightarrow$ 验证早停，且单独用于训练**S2 合法性教练**（与考官隔离）。
+* **仅评估用（严禁训练）**：5 物种 `test`（3,094 条）+ **整物种留出 `Baumanii`**（`test=580`，全量 `2,746`，跨物种 OOD 检验）。
 
-### 2. 强度主监督数据（酵母 GSE135464 代理域 · 严格三切分零交集）
-* **科学诚实声明（为什么用酵母代理域 + 保留 E. coli 负对照）**：
-  * 实测大肠杆菌原生强度数据（`promoter.npy`）序列可预测性极低（PCC 仅 `0.08–0.28`），不足以支撑可靠设计评分；因此与 17 组共同采用课程自带的 **酵母 GSE135464 代理域**（76,851 × 50bp，原生强度范围 `[-0.9, 2.0]`），并把大肠杆菌强度组放入 `03_负对照_Ecoli强度组` 做跨域负对照（酵母裁判在 E. coli 上 PCC $\approx 0$）。
-  * **论文中必须如实声明**：强度评估结论适用于酵母代理域，对 `81bp` 生成序列打分属于跨长度外推，**不得宣称大肠杆菌原生强度达标**。
-* **严格零交集三切分（seed=42 十分位分层，两两序列交集 = 0）**：
-
-| 切分文件 | 样本量 | 均值 / 标准差 | 唯一合法角色（严禁串用！） |
+### 2. 强度主监督数据（酵母 GSE135464 代理域，50bp，严格零交集三切分）
+| 切分文件 | 样本量 | 均值 / 标准差 | 唯一合法用途 |
 | :--- | :---: | :---: | :--- |
-| `01_训练用/酵母强度_gen_train（S1微调+强度裁判训练）.jsonl` | **53,795** | `-0.3455 / 0.6702` | ① 生成模型条件微调/迁移训练池<br>② **独立最终强度裁判 B** 训练<br>③ **新颖性（Novelty）天然启动子参照库** |
-| `01_训练用/酵母强度_pred_design（仅S3_rerank）.jsonl` | **11,528** | `-0.3446 / 0.6704` | **仅用于训练设计期代理裁判 A (`ProxyOracle`)**：供 S3 重排、DPLM-2 引导扩散、DPO 偏好打分使用（与最终裁判数据 **0 重叠**！） |
-| `02_仅评估用/酵母强度_pred_judge（仅最终强度评估）.jsonl` | **11,528** | `-0.3448 / 0.6672` | **仅用于最终强度裁判精度验收（含 1000x Bootstrap CI），绝不参与任何训练！** |
+| `01_训练用/酵母强度_gen_train（...）.jsonl` | **53,795** | `-0.3455 / 0.6702` | ① 生成模型训练/微调/少样本下采样<br>② 已用于训练**最终强度考官 B**<br>③ **新颖性（Novelty）天然参照库** |
+| `01_训练用/酵母强度_pred_design（...）.jsonl` | **11,528** | `-0.3446 / 0.6704` | 已用于训练**强度教练 A（ProxyOracle）**（与考官 0 重叠） |
+| `02_仅评估用/酵母强度_pred_judge（...）.jsonl` | **11,528** | `-0.3448 / 0.6672` | **仅用于强度裁判验收，严禁参与任何训练或调参** |
 
-* **冻结条件目标与容差（`w2_judge_freeze` 口径，禁止私自改归一化）**：
-  * 直接使用 JSONL 原生 `strength` 标尺（`[-0.9, 2.0]`）：
-  * 三档目标值 **`bin_target`**：**`low = -0.9` / `mid = -0.1` / `high = 0.7`**；
-  * 统一达标容差：**`tol = 0.3351210546801682`**（$| \hat{y} - y_{\text{target}} | \le 0.335121$ 判定命中）；
-  * 标准生成长度：**`design_length = 81`**（评估器同时兼容 `50bp` 与 `81bp`，对 `81bp` 序列采用滑窗 50bp 聚合推理）。
+* **负对照与诚实声明**：大肠杆菌原生强度集（`03_负对照_Ecoli强度组`，11,884 条）序列可预测性过低，已按约定作为跨域负对照保留。**所有论文与答辩结论须如实注明：强度评估仅适用于酵母代理域，对 81bp 序列打分属跨长度滑窗外推，不得宣称大肠杆菌原生强度达标。**
 
 ---
 
-## 二、统一生物基础模型（gLM）选型规范
+## 二、冻结模型选型（严格遵守变量隔离）
 
-遵循**变量隔离（固定 backbone，只改变策略）**原则，全组锁定 **2 个生成主力模型**：
-
-| 阵营 | 指定主力模型 | 推荐 HuggingFace Model ID | 承担策略与负责人 |
+### 1. 生成端两大主力模型（同阵营内固定底座，只变策略）
+| 阵营 | 主力模型 | 候选规格（同阵营内须统一锁死 1 个） | 负责策略 |
 | :--- | :--- | :--- | :--- |
-| **自回归主力 (CLM)** | **`HyenaDNA-medium / small`** | • 主力：`LongSafari/hyenadna-medium-160k-seqlen-hf`<br>• 轻量：`LongSafari/hyenadna-small-32k-seqlen-hf` | **成员 B & D**：原生基线（似然采样 / 条件 LoRA）、**ProtGPT2 少样本 KL 正则迁移**、**DPO 多轮迭代闭环**（Round 0 $\rightarrow$ 4） |
-| **双向 MLM 主力** | **`Nucleotide Transformer v2`** | • 标准：`InstaDeepAI/nucleotide-transformer-v2-250m-multi-species`<br>• 轻量/高配：`50m` / `500m-multi-species` | **成员 C**：原生 MLM 基线、**DPLM-2 离散引导扩散**（固定 6-mer 精准控长 + Best-of-K 引导）、*(可选)* **ESM-2 零样本突变进化** |
+| **自回归 (CLM)** | **`HyenaDNA`** | `LongSafari/hyenadna-small-32k-seqlen-hf`<br>`LongSafari/hyenadna-medium-160k-seqlen-hf` | **成员 B**：原生基线（似然采样 / 条件 LoRA）、**ProtGPT2 少样本 KL 正则迁移**<br>**成员 D**：**DPO 多轮迭代闭环**（Round 0–4） |
+| **双向 (MLM)** | **`Nucleotide Transformer v2`** | `InstaDeepAI/nucleotide-transformer-v2-250m-multi-species`<br>*(轻量/高配可选 `50m` / `500m`)* | **成员 C**：原生 MLM 基线、**DPLM-2 离散引导扩散（Best-of-K）**、*(可选)* **ESM-2 零样本突变** |
 
-### 评估端双重隔离裁判（数据 + 架构双重防作弊！）
-* **设计期代理裁判 A (`ProxyOracle`)**：`DNABERT-2-117M + LoRA`（或 `NT-v2-50m`），强度部分**仅训于 `pred_design`（11,528）**，引导合法性可选 `s2_guidance_validity`（仅训于 5 物种 `dev` 1,529）。
-* **最终独立评估裁判 B (`IndependentStrengthEvaluator`)**：3 种子异构集成（多尺度 Motif-CNN + BiGRU + 8 维理化门控融合），**仅训于 `gen_train`（53,795）**，并在 `pred_judge`（11,528）上做 Bootstrap 验收。**代理与最终裁判不仅架构完全正交，训练样本也 0 交集！**
+### 2. 已冻结 4 大评估裁判（训练已完成，直接加载使用）
+| 裁判模块 | 角色 | 底座与训练数据 | 留出实测精度 |
+| :--- | :--- | :--- | :--- |
+| **`s2_guidance_validity`** | **合法性教练**（优化期） | `NT-v2-50M + LoRA`（5 物种 `dev` 1,529） | 5 物种 AUC `0.8293` ｜ Baumanii OOD AUC `0.8660` |
+| **`proxy_strength_glm`** | **强度教练**（优化期） | `NT-v2-50M + LoRA`（`pred_design` 11,528） | `pred_judge` PCC `0.4339` ｜ Spearman `0.4037` |
+| **`validity_oracle`** | **最终合法性考官**（验收期） | `NT-v2-50M + LoRA`（5 物种 `train` 10,684） | 5 物种 AUC **`0.8794`** ｜ Baumanii OOD AUC **`0.9152`** |
+| **`independent_strength_ensemble`** | **最终强度考官**（验收期） | 3 种子异构 Conv-BiGRU-PhysChem（`gen_train` 53,795） | `pred_judge` PCC **`0.5368`** [95% CI `0.5214, 0.5522`]，Spearman `0.5075`，RMSE `0.5630`；E. coli 负对照 PCC `0.0418` |
+
+* **权限红线**：成员 B / C / D 在引导、重排、DPO 阶段**只能**调用 `ProxyOracle(use_s2_guidance_validity=True)`（2 位教练）；**严禁**调用最终考官参与任何训练或搜索。
 
 ---
 
-## 三、统一 5 维评估契约与协作纪律
+## 三、统一任务目标、评测指标与数据契约
 
-1. **固定随机种子**：核心对比实验推荐跑满 **5 个种子 `{42, 123, 2026, 7, 99}`**（保证双侧 Wilcoxon 检验有效）；最低不少于 3 种子 `{42, 123, 2026}`（配对 t 检验 + 95% CI + Cohen's d）。
-2. **统一输出 CSV 列名**（导出至 `F:\code\cell\results\generated\`）：
+1. **冻结目标与阈值（`w2_judge_freeze`，直接使用酵母原生 `[-0.9, 2.0]` 标尺）**：
+   * 目标强度 `bin_target`：**`low = -0.9`** / **`mid = -0.1`** / **`high = 0.7`**；
+   * 达标容差：**`tol = 0.335121`**（$| \hat{y} - y_{\text{target}} | \le \text{tol}$ 判定达标）；
+   * 合法性阈值：**`0.5`**；标准设计长度：**`81bp`**（纯大写 `A/C/G/T`，评估器同步兼容 `50bp`）。
+2. **固定随机种子与统计口径**：
+   * 推荐跑满 **5 种子 `{42, 123, 2026, 7, 99}`**（支持有效双侧 Wilcoxon 检验）；最低不少于 3 种子 `{42, 123, 2026}`（配对 t 检验 + 95% CI + Cohen's d）。
+3. **5 维统一评测指标**（全部由 `evaluator/evaluate.py` 自动计算）：
+   * **合法性**：`validity_pass_rate`、`-35/-10 box` 规范 motif 率、均聚物缺陷率、*(可选)* gLM 困惑度；
+   * **有效性**：独立考官 `indep_strength_mean` / `indep_target_hit_rate` / `indep_target_mae`、`reward_hacking_gap`（教练分 − 考官分）、8 维理化 Wasserstein/KS 距离；
+   * **新颖性**：相对 `gen_train` (53,795) 的 `nov_max_identity`、`nov_novelty_rate`（`<0.9` 占比）、4-mer 最近邻余弦距离；
+   * **多样性**：`unique_seq_ratio`、`mean_pairwise_identity`、3-mer 香农熵；
+   * **效率**：生成耗时 `gen_time_sec`、峰值显存 `peak_vram_gb`。
+4. **标准 CSV 导出格式**（所有策略统一字段）：
    ```text
    strategy, backbone, seed, round, target_level, seq_id, sequence, gen_time_sec, peak_vram_gb
    ```
-   其中 `target_level` 统一填 `low` / `mid` / `high`。
-3. **统一评测入口**：
-   ```bash
-   python evaluator/evaluate.py \
-       --inputs /mnt/f/code/cell/results/generated \
-       --baseline_strategy native_lora_sft
-   ```
-   自动输出 5 维指标（含 PRD-01 同名字段 `nov_max_identity` / `nov_novelty_rate`、`reward_hacking_gap`）、`summary_mean_std.csv` 及 `significance_tests.csv`。
-4. **大文件存储纪律**：所有模型权重（`*.pt`）与大评估表自动落盘到 `F:\code\cell\artifacts\checkpoints\` 和 `F:\code\cell\results\evaluation\`（WSL 下 `/mnt/f/code/cell/...`），严禁写入 WSL 根目录或强行提交进 Git。
+5. **存储与协作纪律**：数据包、权重包（`checkpoints/`，624 MB）与 `hf_cache`（214 MB）存本地数据盘（WSL 放 Windows 盘），不提交 Git；每人每周留存 1–2 张 AI 辅助截图交成员 E 汇总 `ai_usage_report/`。
+
+---
+
+## 四、开工前群内最后确认的 2 项参数
+
+- [ ] 确认每 `(策略 × 种子)` 生成条数 `N`（`500` 或 `1000`）及主实验档位（先跑 `high` 还是 `low / mid / high` 三档全跑）
+- [ ] 确认同阵营锁定规格：成员 B/D 统一 `HyenaDNA-small` 或 `medium`；成员 C 统一 `NT-v2-250m` 或 `50m`
